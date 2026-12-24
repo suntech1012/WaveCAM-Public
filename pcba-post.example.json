@@ -1,0 +1,18 @@
+{
+  "source": "合成演示，非生产规范",
+  "version": "demo-1",
+  "unit": "mm",
+  "rules": {},
+  "post": {
+    "frame": "board_top_mm",
+    "test_side": "top",
+    "probe_mm": 1.2,
+    "limits": {"pitch": 0, "gap": 0, "access": 0, "cut": 0, "coat": 0, "tool": 0},
+    "points": [{"id":"TP1","side":"top","xy":[2,2]}, {"id":"TP2","side":"top","xy":[6,2]}],
+    "cuts": [{"id":"V1","kind":"vcut","line":[[2,0],[2,5]],"width_mm":0.5}],
+    "coat": [{"id":"A","side":"top","polygon":[[1,1],[3,1],[3,3],[1,3]]}],
+    "keepout": [{"id":"K","side":"top","polygon":[[2,2],[4,2],[4,4],[2,4]]}],
+    "obstacles": [{"id":"FIX","side":"top","polygon":[[5,1],[6,1],[6,3],[5,3]]}],
+    "tools": [{"ref":"R1","side":"top","polygon":[[3,1],[7,1],[7,3],[3,3]]}]
+  }
+}

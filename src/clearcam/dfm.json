@@ -1,0 +1,27 @@
+{
+  "source": "IPC 刚性板预审",
+  "version": "2221C / 2222B / 6012F",
+  "unit": "mm",
+  "rules": {
+    "hole_edge": {
+      "enabled": true,
+      "min_mm": null,
+      "clause": "矩形几何（非 IPC 数值）"
+    },
+    "hole_gap": {
+      "enabled": true,
+      "min_mm": null,
+      "clause": "待采购文件规定机械净距"
+    },
+    "ring": {
+      "enabled": true,
+      "min_mm": null,
+      "clause": "2221C 表9-1 参考"
+    },
+    "copper_edge": {
+      "enabled": true,
+      "min_mm": null,
+      "clause": "6012F §3.5.2 待采购文件"
+    }
+  }
+}
