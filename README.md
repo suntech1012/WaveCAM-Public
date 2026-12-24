@@ -11,6 +11,10 @@ Local-first Windows PCB/PCBA CAM and DFM workbench. View Gerber and Excellon man
 
 Results are engineering screening, not IPC acceptance, full electrical DRC, or production certification. Missing evidence is explicitly marked. The default rules contain no vendor or employer-specific manufacturing checklist or threshold set.
 
+## Windows download
+
+[Download WaveCAM 1.5.0 Windows x64](https://github.com/suntech1012/WaveCAM-Public/releases/tag/v1.5.0). Extract the portable ZIP and run WaveCAM.exe on Windows 10/11 (64-bit); keep its _internal folder intact. This is an unsigned build. The matching open-source library source archive and SHA-256 checksums are available on the same release page. [Binary licenses and build information](BINARY-LICENSES.md).
+
 ## Run from source
 
 Requires Python 3.10+ on Windows.
@@ -37,4 +41,5 @@ The build script creates and tests a local Windows executable. Third-party Pytho
 ## License
 
 The original public-edition source is licensed under [Apache-2.0](LICENSE). Third-party components retain their respective licenses; see [THIRD-PARTY.md](THIRD-PARTY.md). Private rule packages, employer data, and private repository history are explicitly excluded from this publication.
+
 
