@@ -36,4 +36,5 @@ The build script creates and tests a local Windows executable. Third-party Pytho
 
 ## License
 
-The code is published for review. No project-wide reuse or redistribution license has been selected yet. Dependency licenses remain applicable.
+The original public-edition source is licensed under [Apache-2.0](LICENSE). Third-party components retain their respective licenses; see [THIRD-PARTY.md](THIRD-PARTY.md). Private rule packages, employer data, and private repository history are explicitly excluded from this publication.
+

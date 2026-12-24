@@ -8,9 +8,9 @@ Push-Location -LiteralPath $root
 $saved = $env:QT_QPA_PLATFORM
 try {
     $env:QT_QPA_PLATFORM = "offscreen"
-    & $Python -B -m PyInstaller --noconfirm --onefile --windowed --noupx --name WaveCAM --icon (Join-Path $root 'gerber_viewer.ico') --version-file (Join-Path $root 'packaging\version.txt') --paths (Join-Path $root 'src') --distpath $dist --workpath (Join-Path $build 'work') --specpath $build --add-data ((Join-Path $root 'src\clearcam\dfm.json')+':clearcam') --add-data ((Join-Path $root 'src\clearcam\help.html')+':clearcam') --collect-binaries shapely --exclude-module pytest --exclude-module tkinter --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets --exclude-module PySide6.QtQuick --exclude-module PySide6.QtQml (Join-Path $root 'packaging\wavecam_entry.py')
+    & $Python -B -m PyInstaller --noconfirm --onedir --windowed --noupx --name WaveCAM --icon (Join-Path $root 'gerber_viewer.ico') --version-file (Join-Path $root 'packaging\version.txt') --paths (Join-Path $root 'src') --distpath $dist --workpath (Join-Path $build 'work') --specpath $build --add-data ((Join-Path $root 'src\clearcam\dfm.json')+':clearcam') --add-data ((Join-Path $root 'src\clearcam\help.html')+':clearcam') --collect-binaries shapely --exclude-module pytest --exclude-module tkinter --exclude-module PySide6.QtWebEngineCore --exclude-module PySide6.QtWebEngineWidgets --exclude-module PySide6.QtQuick --exclude-module PySide6.QtQml (Join-Path $root 'packaging\wavecam_entry.py')
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
-    $exe = Join-Path $dist 'WaveCAM.exe'
+    $exe = Join-Path $dist 'WaveCAM\WaveCAM.exe'
     $sample = Join-Path $root 'samples\dfm_acceptance'
     $report = Join-Path $build 'smoke.txt'
     $run = Start-Process -FilePath $exe -ArgumentList @('--smoke-test',('"'+$sample+'"'),('"'+$report+'"')) -WindowStyle Hidden -PassThru
@@ -22,3 +22,4 @@ try {
     $env:QT_QPA_PLATFORM = $saved
     Pop-Location
 }
+
