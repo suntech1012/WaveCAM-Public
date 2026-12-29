@@ -43,3 +43,6 @@ local_rules/
 *.tgz
 *.tar.gz
 !samples/dfm_acceptance/qa.*
+
+# Local test/frozen output trees; release artifacts are separate.
+dist-*/

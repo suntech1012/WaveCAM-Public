@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 
 from .excellon import parse_excellon
 from .gerber import classify_layer, parse_gerber
 from .model import Board, Layer
-from .macro_export import is_macro, polygon_record
+from .macro_export import is_macro, macro_record
+from .parameter_macro import parameter_macro_record
 
 SUPPORTED_EXTENSIONS = {
     ".gbr", ".ger", ".gtl", ".gbl", ".gts", ".gbs", ".gto", ".gbo",
@@ -183,10 +185,15 @@ def _report_sim_profile(layers: list[Layer]) -> Layer | None:
     return candidates[0] if len(candidates) == 1 else None
 
 
+MACRO_REVIEW_ONLY = "包含自定义光圈：可预览，但拼板生产导出不支持保真写回该光圈"
+
+
 def load_files(paths: list[str | Path]) -> Board:
     layers: list[Layer] = []
     failures: list[str] = []
     empty: list[str] = []
+    empty_paste=[]
+    empty_legend=[]
     binary: list[str] = []
     bare_cam = False
     for item in paths:
@@ -217,6 +224,10 @@ def load_files(paths: list[str | Path]) -> Board:
             # 不能当成图层显示（压缩包里尤其常见）。
             if layer.object_count:
                 layers.append(layer)
+            elif layer.explicit_empty_paste:
+                empty_paste.append(layer)
+            elif layer.explicit_empty_legend:
+                empty_legend.append(layer)
             else:
                 empty.append(path.name)
         except (OSError, ValueError, IndexError) as error:
@@ -229,14 +240,68 @@ def load_files(paths: list[str | Path]) -> Board:
         ordered = iter(numbered)
         layers = [next(ordered) if l.kind == "内层线路" and l.copper_level else l for l in layers]
     board = Board(layers=layers, reported_sim_profile=_report_sim_profile(layers))
+    for l in empty_paste:
+        side="top" if l.file_function[1]=="top" else "bottom"
+        if (sum(x.kind==l.kind for x in empty_paste)!=1
+                or any(x.kind==l.kind for x in layers)):
+            failures.append(f"{l.name}：同面钢网空/非空文件不唯一，需核对")
+            continue
+        board.explicit_empty_paste[side]=l.name
+    for l in empty_legend:
+        side="top" if l.file_function[1]=="top" else "bottom"
+        if (sum(x.kind==l.kind for x in empty_legend)!=1
+                or any(x.kind==l.kind for x in layers)):
+            failures.append(f"{l.name}：同面丝印空/非空文件不唯一，需核对")
+            continue
+        board.explicit_empty_legend[side]=l.name
+    component_layers=[l for l in layers if l.file_function[:1]==("component",)]
+    sides=Counter(l.file_function[-1] for l in component_layers)
+    unsafe_prefixes=("未解析图像变换","轴选择 AS","含 Gerber 步进重复 SR",
+                     "未知层极性","引用了未定义的光圈","未选择光圈",
+                     "Gerber 文件功能属性冲突","Gerber 文件极性属性冲突")
+    raw=[c for l in component_layers if sides[l.file_function[-1]]==1
+         and not any(w.startswith(unsafe_prefixes) for w in l.warnings)
+         for c in l.x3_components]
+    refs=Counter(c.refdes.casefold() for c in raw)
+    board.components=[c for c in raw if refs[c.refdes.casefold()]==1]
+    if board.components:
+        board.centroid_source="Gerber X3: embedded placement"
+    if component_layers:
+        # Existing Gerber export does not preserve X3 attribute scopes.
+        board.production_export_reason="包含 Gerber X3 组件数据；当前拼板导出无法保真写回组件属性"
+        if any(n>1 for n in sides.values()) or len(raw)!=len(board.components):
+            component_layers[0].warnings.append("X3 同面多份文件或重复位号，未自动采用歧义坐标")
+    from .dfm_drill_report import associate_reports
+    associate_reports(board)
+    # A completely qualified native through-drill can be safely split by
+    # explicit source plating AND purpose. Partial/conflicting metadata blocks.
+    from .dfm_drill_report import plating
+    from .panel_drills import split_native_through_drills
+    if any(l.kind=="钻孔" and (l.file_function[:1]==("mixedplating",) or l.native_drill_function or
+               any(plating(l,f) is None for f in l.flashes+l.draws)
+               and bool(l.native_drill_plating)) and split_native_through_drills(board,l) is None for l in layers):
+        board.production_export_reason="；".join(filter(None,(board.production_export_reason,
+           "包含混合或冲突的原生钻孔镀性；当前拼板生产导出无法保真写回逐刀具属性")))
+    from .dfm_pad_master import associate_pad_masters
+    associate_pad_masters(board)
+    from .dfm_design_rules import associate_design_rules
+    associate_design_rules(board)
+    from .gerber_job import associate_job
+    associate_job(board)
     if any(w.startswith("槽孔坐标尾零复核") for layer in layers for w in layer.warnings):
         board.preview_only_reason = "锣槽原始坐标有异常，按同批槽长恢复后仅供预览；请取得确认后的钻孔文件"
+    if any(any(is_macro(o.aperture) for o in l.draws)
+           or any(is_macro(o.aperture) and not (macro_record(o.aperture) or parameter_macro_record(o.aperture)) for o in l.flashes)
+           for l in layers):
+        reason="包含不可保真写回的宏光圈，禁止拼板生产导出"
+        board.production_export_reason="；".join(filter(None,(board.production_export_reason,reason)))
     if not board.preview_only_reason and any(
         any(is_macro(o.aperture) for o in layer.draws)
-        or any(is_macro(o.aperture) and not polygon_record(o.aperture) for o in layer.flashes)
-        for layer in layers
+        or any(is_macro(o.aperture) and (not o.aperture.macro_geometry or (o.aperture.macro_parameters and not parameter_macro_record(o.aperture)))
+               for o in layer.flashes)
+        for layer in layers if layer.file_function[:1]!=("component",)
     ):
-        board.preview_only_reason = "包含自定义光圈：可预览，但拼板生产导出不支持保真写回该光圈"
+        board.preview_only_reason = MACRO_REVIEW_ONLY
     if (not board.preview_only_reason
             and any(is_macro(f.aperture) for layer in layers for f in layer.flashes)
             and (failures or binary or any(w.startswith((

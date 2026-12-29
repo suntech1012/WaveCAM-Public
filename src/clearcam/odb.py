@@ -266,6 +266,28 @@ def build(files):
             board.layers.append(outline)
     else:
         notes.add("缺少 step profile")
+    from .odb_components import associate_odb_placements
+    try:
+        associate_odb_placements(board,files,base,layers,notes,default_units=default)
+    except (ValueError,OverflowError) as exc:
+        notes.add("ODB++ component data not adopted: "+str(exc)[:120])
+    from .odb_toeprints import associate_odb_toeprints
+    try:
+        associate_odb_toeprints(board,files,base,layers,notes,default_units=default)
+    except (ValueError,OverflowError) as exc:
+        notes.add("ODB++ toeprint records not adopted: "+str(exc)[:120])
+    from .odb_pin_features import associate_pin_features
+    try:
+        associate_pin_features(board,files,base,layers,notes,default_units=default)
+    except (ValueError,OverflowError) as exc:
+        notes.add("ODB++ FID source feature records not adopted: "+str(exc)[:120])
+    from .odb_smd_attributes import associate_smd_attributes
+    associate_smd_attributes(board,files,base,layers,notes,default_units=default)
+    from .odb_bom import associate_embedded_bom
+    try:
+        associate_embedded_bom(board,files,base,notes)
+    except (ValueError,OverflowError) as exc:
+        notes.add("ODB++ BOM data not adopted: "+str(exc)[:120])
     check(board.layers, "没有可显示图元 " + " ".join(sorted(notes)[:4]))
     check_render_cost(board)
     board.layers[0].warnings.extend(sorted(notes))

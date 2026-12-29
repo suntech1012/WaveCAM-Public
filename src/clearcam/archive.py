@@ -97,7 +97,11 @@ def _extract_zip(archive: Path, dest: Path) -> None:
                 target = _archive_target(dest, name)
                 if target is None:
                     continue
-                if target.suffix.lower() in {".gm", ".extrep"} and info.file_size > (4 << 20):
+                if target.suffix.lower() in {".gm", ".extrep", ".gpt", ".gpb"} and info.file_size > (4 << 20):
+                    continue
+                if target.suffix.lower() in {".drr",".ldp",".rul",".gbrjob"} and info.file_size > (1 << 20):
+                    continue
+                if target.suffix.lower()==".gbrjob" and info.file_size > 1_000_000:
                     continue
                 if is_jlc_cam_bare_name(target) and info.file_size > (32 << 20):
                     continue
@@ -150,7 +154,7 @@ def _archive_target(dest: Path, member: str) -> Path | None:
             return None
     entry = Path(relative.name)
     if (not is_supported(entry) and not is_jlc_cam_bare_name(entry)
-            and entry.suffix.lower() not in {".gm", ".extrep"}):
+            and entry.suffix.lower() not in {".gm", ".extrep", ".drr", ".ldp", ".gpt", ".gpb", ".rul", ".gbrjob"}):
         return None
     return _inside(dest, str(relative))
 
@@ -168,6 +172,10 @@ def _unpack_rar_stream(source, dest: Path) -> None:
                 raise ArchiveError("RAR 内单个文件超过 128 MB，已停止读取")
             target = _archive_target(dest, member.name)
             if target is None:
+                continue
+            if target.suffix.lower() in {".gm",".extrep",".gpt",".gpb"} and member.size > (4 << 20):
+                continue
+            if target.suffix.lower() in {".drr",".ldp",".rul",".gbrjob"} and member.size > (1 << 20):
                 continue
             key = str(target.relative_to(dest.resolve())).casefold()
             if key in seen:
@@ -290,7 +298,7 @@ def _dest_dir(archive: Path) -> Path:
     # A cache key is not a display name. Avoid repeating a long project title
     # in the extraction path and keep same-name archives in separate folders.
     identity = (os.fsencode(archive.resolve()) +
-                f"\0{meta.st_size:x}\0{meta.st_mtime_ns:x}\0profile-report-v2-bare-cam".encode("ascii"))
+                f"\0{meta.st_size:x}\0{meta.st_mtime_ns:x}\0profile-report-v5-design-rules".encode("ascii"))
     base = _windows_path(_temp_root()) / hashlib.sha256(identity).hexdigest()[:24]
     candidate = base
     suffix = 1
@@ -303,6 +311,113 @@ def _dest_dir(archive: Path) -> Path:
         candidate = Path(f"{base}-{suffix}")
         if suffix > 50:
             raise ArchiveError("无法创建解压目录，请重试")
+
+
+def _zip_related_evidence(archive, dest, project):
+    """Only inspect the selected CAM directory; keep evidence local, unconfirmed."""
+    from collections import Counter
+    import re
+    relative = project.relative_to(dest)
+    expected_parent = PurePosixPath(relative.as_posix())
+    out = []
+    candidates = []
+    try:
+        with zipfile.ZipFile(archive) as z:
+            if len(z.infolist()) > 8192:
+                return []
+            for info in z.infolist():
+                if info.is_dir() or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG):
+                    continue
+                if info.create_system == 0 and info.external_attr & 0x400:
+                    continue
+                rel=PurePosixPath(_member_name(info).replace("\\","/"))
+                if rel.is_absolute() or rel.parent != expected_parent:
+                    continue
+                name=rel.name
+                if (not name or name.endswith(("."," ")) or len(name)>240 or
+                    any(ord(c)<32 or c in '<>:"|?*' for c in name) or
+                    name.split(".",1)[0].rstrip().casefold() in _WIN_DEVICES):
+                    continue
+                ext=Path(name).suffix.casefold()
+                lower=name.casefold()
+                if ext==".pcbdoc": kind="altium"
+                elif ext==".kicad_pcb":kind="cad"
+                elif ext in (".xlsx",".csv",".tsv") and ("bom" in lower or "物料清单" in lower):kind="bom"
+                elif ext in (".csv",".tsv",".txt") and (re.search(r"pick.?place|position|(?:^|[-_ ])cpl(?:[-_ .]|$)|(?:^|[-_ ])pos(?:[-_ .]|$)",lower) or "坐标" in lower):kind="placement"
+                else:continue
+                candidates.append((name,kind,info))
+            if len(candidates)>32:return []
+            counts=Counter(n.casefold() for n,_,_ in candidates)
+            remaining=128<<20
+            for name,kind,info in candidates:
+                record=dict(name=name,kind=kind,status="candidate",path="")
+                out.append(record)
+                max_size=(64 if kind in ("cad","altium") else 8)<<20
+                if counts[name.casefold()]!=1 or not 0<info.file_size<=max_size:
+                    record["status"]="ambiguous_or_size";continue
+                if info.flag_bits & 1:
+                    record["status"]="protected";continue
+                # Altium binary source header is inspected only. Do not try
+                # to decrypt or treat a conversion as an authoritative profile.
+                if kind=="altium":
+                    with z.open(info) as stream:head=stream.read(8)
+                    record["status"]="altium_binary" if head==bytes.fromhex("d0cf11e0a1b11ae1") else "altium_unsupported"
+                    continue
+                if info.file_size>remaining:
+                    record["status"]="ambiguous_or_size";continue
+                remaining-=info.file_size
+                with z.open(info) as stream:
+                    head=stream.read(128)
+                    if (kind=="cad" and not head.lstrip(b"\xef\xbb\xbf\r\n\t ").startswith(b"(kicad_pcb")) or (Path(name).suffix.casefold()==".xlsx" and not head.startswith(b"PK")):
+                        record["status"]="unsupported_format";continue
+                    # Files are staged outside the CAM directory, under the
+                    # same private archive cache. Never overwrite a source.
+                    evidence_dir=dest.parent/(dest.name+"-review-evidence")
+                    evidence_dir.mkdir(exist_ok=True)
+                    target=_inside(evidence_dir,name)
+                    if target is None:
+                        record["status"]="unsafe_name";continue
+                    digest=hashlib.sha256()
+                    digest.update(head)
+                    with tempfile.TemporaryFile() as tmp:
+                        tmp.write(head)
+                        size=len(head)
+                        while True:
+                            chunk=stream.read(65536)
+                            if not chunk:break
+                            size+=len(chunk)
+                            if size>max_size:raise ValueError("evidence size")
+                            digest.update(chunk);tmp.write(chunk)
+                        key=digest.hexdigest()
+                        if size!=info.file_size:raise ValueError("evidence size")
+                        # Content-addressed subfolder prevents stale/colliding payload.
+                        folder=evidence_dir/key
+                        folder.mkdir(exist_ok=True)
+                        target=_inside(folder,name)
+                        if target is None:raise ValueError("evidence name")
+                        if not target.exists():
+                            tmp.seek(0)
+                            with target.open("xb") as sink:shutil.copyfileobj(tmp,sink)
+                        else:
+                            with target.open("rb") as existing:
+                                if hashlib.file_digest(existing,"sha256").hexdigest()!=key:
+                                    raise ValueError("evidence collision")
+                        record.update(status="candidate",path=str(target))
+    except (OSError,ValueError,RuntimeError,zipfile.BadZipFile):
+        # Discovery failure must not invalidate an otherwise readable Gerber.
+        return []
+    return out
+
+
+def related_evidence_text(records):
+    labels={"altium":"Altium PCBdoc","cad":"KiCad CAD","bom":"BOM","placement":"坐标"}
+    states={"candidate":"候选，需确认同版/原点","altium_binary":"二进制文件，需原生工具导出","altium_unsupported":"文件头不是标准 Altium 二进制；可能受保护或格式不支持，请在授权环境另存/导出","protected":"压缩包加密，需授权解压","ambiguous_or_size":"重名或超过安全尺寸限制","unsupported_format":"文件格式不支持","unsafe_name":"不安全文件名"}
+    return "\n".join(f"{labels[r['kind']]}：{r['name']}（{states.get(r['status'],'未采用')}）" for r in records)
+
+
+def related_evidence_path(board,kind):
+    candidates=[r["path"] for r in getattr(board,"reported_archive_evidence",[]) if r["kind"]==kind and r["status"]=="candidate" and r["path"]]
+    return candidates[0] if len(candidates)==1 and Path(candidates[0]).is_file() else ""
 
 
 def load_archive(path: str | Path) -> Board:
@@ -329,8 +444,13 @@ def load_archive(path: str | Path) -> Board:
         extractor(archive, dest)
         (dest / _MARKER).write_text("ok", encoding="utf-8")
 
-    board = load_directory(_project_dir(dest))
+    project = _project_dir(dest)
+    board = load_directory(project)
+    if archive.suffix.casefold()==".zip":
+        board.reported_archive_evidence=_zip_related_evidence(archive,dest,project)
     if not board.layers:
         raise ArchiveError("压缩包里没有可显示的 Gerber / Excellon 图层")
     board.name = archive.stem
+    if archive.suffix.lower() == ".zip":
+        board.archive_source = Path(path).absolute()
     return board

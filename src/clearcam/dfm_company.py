@@ -4,9 +4,12 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 
 from .measure import board_holes, point_segment_closest, segment_segment_closest
 from .model import Board
+from .dfm_nominal import serious_warnings
+from .dfm_atomic import Assessment
 
 
 @dataclass(frozen=True)
@@ -14,6 +17,9 @@ class Result:
     status: str
     note: str
     xy: tuple | None = None
+    measured: str | None = None
+    limit: str | None = None
+    atomic: Assessment | None = None
 
 
 @dataclass(frozen=True)
@@ -25,6 +31,9 @@ class Facts:
     split: str = ""
     wave_side: str = ""
     structure: str = ""
+    process: tuple = ()
+    route_profile_label: str = ""
+    route_profile_keys: tuple = ()
 
 
 CHECKS = {"silk", "dip_smt", "via_min", "al_width", "thin_vcut"}
@@ -71,8 +80,10 @@ def load_catalog(path):
 
 
 def default_catalog():
-    # Source checkout only. The user-supplied profile is not packaged.
-    return Path(__file__).resolve().parents[2] / "local_rules" / "process-review.json"
+    # Source checkout only. This private profile is not in package data or the EXE.
+    if getattr(sys,"frozen",False):
+        return Path(sys.executable).parent / "company-pcb-review.json"
+    return Path(__file__).resolve().parents[2] / "local_rules" / "company-pcb-review.json"
 
 
 def _one(board, kind):
@@ -80,7 +91,7 @@ def _one(board, kind):
     if len(layers)!=1:
         return None
     l=layers[0]
-    if l.negative or l.warnings or l.object_count>50000 or any(
+    if l.negative or serious_warnings(l) or l.object_count>50000 or any(
         obj.polarity!="D" for objs in (l.draws,l.flashes,l.regions) for obj in objs):
         return None
     return l
@@ -210,13 +221,14 @@ def _dip_smt(board,facts,low,high):
     if not copper or not mask or not paste:
         return Result(PENDING,"缺少可信的同面铜、阻焊或钢网，不能用无钻孔代替 SMT 证据。")
     drilled=[l for l in board.layers if l.kind=="钻孔"]
-    if not drilled or any(l.negative or l.warnings or l.object_count>25000 for l in drilled):
+    if not drilled or any(l.negative or serious_warnings(l) or l.object_count>25000 for l in drilled):
         return Result(PENDING,"缺有效钻孔或钻孔数据不完整。")
     holes=list(board_holes(Board(layers=drilled)))
     if not holes:
         return Result(PENDING,"没有可靠的圆孔/槽孔记录。")
     pth={}
-    for l in drilled:
+    from .dfm_drill_report import review_drills
+    for l in review_drills(board):
         if l.drill_plated is not True or l.drill_depth in ("blind","buried"):
             continue
         for f in l.flashes:
@@ -247,7 +259,7 @@ def _dip_smt(board,facts,low,high):
     return Result("初筛未发现",f"这批候选最小净距 {d:.3f} mm；未确认器件归属或治具阴影，不代表整板符合。",xy)
 
 
-def review(board, catalog, facts):
+def review(board, catalog, facts, *, focus_profile=None, evidence=None, clause_profile=None, native_pin_maps=None, native_smd_inventory=None,native_panel_pair=None,native_bom_scope=None):
     c=catalog["thresholds"]
     cache={}
     pending=Result(PENDING,"需按右列证据逐项确认；软件未代判。")
@@ -265,16 +277,35 @@ def review(board, catalog, facts):
             if thickness is None or not facts.split:
                 result=Result(PENDING,"需确认生产板厚和实际分板方式。")
             elif facts.split=="V 割" and thickness<c["thin_vcut"]:
-                result=Result(CANDIDATE,f"板厚 {thickness:g} mm < {c['thin_vcut']:g} mm，且采用 V 割；按限制条款复核。")
+                result=Result(CANDIDATE,f"板厚 {thickness:g} mm < {c['thin_vcut']:g} mm，且采用 V 割；按限制条款复核。",None,f"{thickness:g} mm",f"≥{c['thin_vcut']:g} mm")
             else:
                 result=Result("初筛未触发","已填写的板厚与分板方式未触发本条限制。")
         elif key=="via_min":
+            from .dfm_drill_report import native_via_inventory
+            native=native_via_inventory(board)
             limit=c["hole_by_thickness"].get(facts.thickness_mm)
-            if not limit or not facts.drill_role_confirmed:
+            if native is not None:
+                if not native["vias"]:
+                    result=Result(PENDING,"原生钻孔无可确认圆形 ViaDrill；不将其他孔或缺失信息当作过线孔。")
+                else:
+                    h,name=min(native["vias"],key=lambda pair:pair[0].aperture.size_x)
+                    d=h.aperture.size_x
+                    note=f"原生 ViaDrill 明确 {len(native['vias'])} 个名义孔，最小 Ø{d:.5f} mm（源单位换算名义值）；排除明确元件孔 {native['component']} 个、非镀孔 {native['npth']} 个，未知 {native['unknown']} 个。"
+                    measured=f"{d:.5f} mm"
+                    lim=f"≥{limit:g} mm" if limit else None
+                    if not limit or not facts.drill_role_confirmed:
+                        result=Result("已实测·待补证据",note+"仍需确认实际板厚档位和成品过线孔设计直径，不等于成品验收。",(h.center.x,h.center.y),measured,lim)
+                    elif d<limit-1e-9:
+                        result=Result(CANDIDATE,note+"已有明确名义尺寸小于所确认档位参考限值；临界量需核对源导出精度和成品孔公差。",(h.center.x,h.center.y),measured,lim)
+                    elif not native["complete"]:
+                        result=Result("已实测·待补证据",note+"源孔用途覆盖不完整，不能以已识别子集判整项通过。",(h.center.x,h.center.y),measured,lim)
+                    else:
+                        result=Result("初筛未触发",note+"已确认板厚及成品孔设计直径，全部明确 ViaDrill 名义尺寸满足档位要求；非实物验收。",(h.center.x,h.center.y),measured,lim)
+            elif not limit or not facts.drill_role_confirmed:
                 result=Result(PENDING,"须确认已配置的板厚档位及来源是专用成品过线孔；不对未知档位插值。")
             else:
                 active=[l for l in board.layers if l.kind=="钻孔"]
-                if len(active)!=1 or active[0].drill_plated is not True or active[0].warnings or active[0].negative:
+                if len(active)!=1 or active[0].drill_plated is not True or serious_warnings(active[0]) or active[0].negative:
                     result=Result(PENDING,"需要唯一、明确镀性的过线孔钻孔层。")
                 elif active[0].draws or active[0].regions:
                     result=Result(PENDING,"混入槽或复杂对象，不能当作专用圆形成品过线孔。")
@@ -285,7 +316,7 @@ def review(board, catalog, facts):
                     else:
                         h=min(holes,key=lambda x:x.minor)
                         state=CANDIDATE if h.minor<limit-1e-9 else "初筛未触发"
-                        result=Result(state,f"最小成品孔 Ø{h.minor:.3f} mm；本档参考 Ø{limit:g} mm（{len(holes)} 个圆孔）。",(h.x,h.y))
+                        result=Result(state,f"最小成品孔 Ø{h.minor:.3f} mm；本档参考 Ø{limit:g} mm（{len(holes)} 个圆孔）。",(h.x,h.y),f"{h.minor:.3f} mm",f"≥{limit:g} mm")
         else:
             limit=c["al_width_by_copper"].get(facts.copper_oz)
             if facts.material=="非铝基板":
@@ -312,5 +343,17 @@ def review(board, catalog, facts):
             return Result("本条件不适用", "已确认非铝基板；仅铝基板适用的专项不进入复核。")
         if facts.structure == "刚性单板" and re.match(r"^(检查|核对|确认)(FPC|刚挠)", title, re.I):
             return Result("本条件不适用", "已确认纯刚性结构；柔性或刚挠专项不进入复核。")
-        return evaluate(item["check"])
-    return [(item,scoped(item)) for item in catalog["rules"]]
+        result = evaluate(item["check"])
+        if (item["check"] == "via_min" and item["id"] == "4.16.1a"
+                and item["title"] == "核对成品过线孔最小尺寸（表22）"
+                and item["scope"] == "板厚恰有表列档位且确认孔角色及成品尺寸"
+                and native_smd_inventory and not board.preview_only_reason):
+            from .dfm_design_via import design_via_result
+            return design_via_result(board, native_smd_inventory, facts, evidence or {},
+                                     c["hole_by_thickness"], result)
+        return result
+    from .dfm_scope_profile import select_scope
+    scope=select_scope(catalog,facts,evidence,board,native_panel_pair)
+    rows=[(item,scoped(item)) for item in scope["rules"]]
+    from .dfm_full import enrich_review
+    return enrich_review(board, rows, facts, focus_profile, evidence, silk_limit=c["silk"],clause_profile=clause_profile,native_pin_maps=native_pin_maps,native_smd_inventory=native_smd_inventory,strict_catalog=scope["curated"],native_panel_pair=native_panel_pair,catalog_source=catalog.get("source"),native_bom_scope=native_bom_scope,thresholds=c)

@@ -88,7 +88,7 @@ def test_shape_clearance(ap, gap):
     copper(flashes=[replace(PAD, aperture=replace(ROUND, macro_name="unknown"))]),
     copper(flashes=[replace(PAD, aperture=replace(ROUND, shape="P"))]),
     copper(flashes=[replace(PAD, center=Point(math.nan, 2))]),
-    copper(draws=[replace(TRACE, arc=True, center=Point(4.5, 3))]),
+    copper(draws=[replace(TRACE, arc=True, center=Point(4.0, 3))]),
     copper(regions=[Region(((Point(0,0), Point(1,0), Point(0,1)),))]),
     copper(regions=[Region(((Point(0,0), Point(1,1), Point(1,0), Point(0,1), Point(0,0)),))]),
 ])

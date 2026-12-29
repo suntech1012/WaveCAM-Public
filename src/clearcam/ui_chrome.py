@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QFrame, QPushButton, QStyle, QStyleOptionButton, Q
 from .ui_theme import (
     ICE, ICON_ACTIVE, ICON_DISABLED, ICON_NORMAL, ICON_PRIMARY, PINK, VIOLET,
     PORCELAIN, PORCELAIN_ICON_DISABLED, PORCELAIN_INK, PORCELAIN_PRIMARY_INK,
-    PORCELAIN_STATE_INK, appearance_for,
+    PORCELAIN_STATE_INK, LIGHT, appearance_for,
 )
 
 
@@ -116,7 +116,7 @@ class CyberButton(QPushButton):
             self._paint_caption(painter, opt, ink, enabled, pressed, checked, hovered)
 
     def _paint_porcelain(self, opt):
-        """Round, layered porcelain with a cobalt/violet signal treatment."""
+        """Flat, task-first workbench chrome; native button events remain intact."""
         state = QStyle.StateFlag
         enabled = bool(opt.state & state.State_Enabled)
         pressed = enabled and bool(opt.state & state.State_Sunken)
@@ -126,53 +126,32 @@ class CyberButton(QPushButton):
         primary = bool(self.property("primary"))
         accent = bool(self.property("accent"))
         if not enabled:
-            bg, shade, edge, ink = "#F3F5FA", "#EDF1F8", "#DCE3EF", PORCELAIN_ICON_DISABLED
+            bg, edge, ink = LIGHT["disabled_bg"], LIGHT["border"], LIGHT["disabled"]
         elif checked:
-            bg, shade, edge, ink = "#EAF1FF", "#DDE7FF", "#7291E5", PORCELAIN_STATE_INK
-            if hovered:
-                shade, edge = "#D5E1FF", "#5F7BCD"
+            bg, edge, ink = LIGHT["selected"], LIGHT["primary"], LIGHT["focus"]
         elif primary:
-            bg, shade, edge, ink = "#195BD5", "#4F3FCF", "#3052C7", PORCELAIN_PRIMARY_INK
-            if hovered:
-                bg, shade = "#1450C2", "#4A36BF"
+            bg = LIGHT["primary_pressed"] if pressed else LIGHT["primary_hover"] if hovered else LIGHT["primary"]
+            edge, ink = bg, "#FFFFFF"
         elif accent:
-            bg, shade, edge, ink = "#F3F4FF", "#EBECFD", "#C4CBF1", "#354B99"
-            if hovered:
-                shade, edge = "#E3E7FF", "#9AABE8"
+            bg, edge, ink = (LIGHT["selected"] if pressed or hovered else LIGHT["accent"],
+                             LIGHT["accent_border"], LIGHT["focus"])
         else:
-            bg, shade, edge, ink = "#FFFFFF", "#F7F9FE", "#CFDAEF", PORCELAIN_INK
-            if hovered:
-                shade, edge = "#EAF1FF", "#95ABE3"
-        if pressed:
-            bg, shade = shade, bg
+            bg = LIGHT["selected"] if pressed else LIGHT["hover"] if hovered else LIGHT["surface"]
+            edge, ink = LIGHT["border"], LIGHT["ink"]
         if focused:
-            edge = "#555ED4"
-
-        rect = QRectF(opt.rect).adjusted(.8, .7, -.8, -1.65)
-        radius = 10 if rect.height() >= 30 else 7
-        face = QPainterPath()
-        face.addRoundedRect(rect, radius, radius)
+            edge = LIGHT["focus"] if not primary else "#FFFFFF"
+        rect = QRectF(opt.rect).adjusted(.8, .8, -.8, -.8)
         with QPainter(self) as painter:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            if not pressed and enabled:
-                painter.fillPath(face.translated(0, 1), QColor("#D9E1F1"))
-            grad = _gradient(rect, bg, shade)
-            if enabled and primary and not checked:
-                grad.setStart(rect.topLeft())
-                grad.setFinalStop(rect.bottomRight())
-            painter.fillPath(face, grad)
-            painter.setPen(QPen(QColor(edge), 1.55 if focused else 1))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawPath(face)
+            painter.setBrush(QColor(bg))
+            painter.setPen(QPen(QColor(edge), 1.5 if focused else 1))
+            painter.drawRoundedRect(rect, 4, 4)
             if focused:
-                # Not just a hue change for keyboard users.
-                inset = rect.adjusted(2.3, 2.2, -2.3, -2.2)
-                painter.setPen(QPen(QColor("#CAD7FF" if primary else "#8A96DC"), 1))
-                painter.drawRoundedRect(inset, radius - 2, radius - 2)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(QColor("#FFFFFF" if primary else LIGHT["focus"]), 1))
+                painter.drawRoundedRect(rect.adjusted(2,2,-2,-2), 2, 2)
             if checked:
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor("#4867D6"))
-                painter.drawEllipse(QPointF(rect.right() - 6.5, rect.top() + 6), 1.55, 1.55)
+                painter.fillRect(QRectF(rect.left()+5, rect.bottom()-3, rect.width()-10, 2), QColor(LIGHT["primary"]))
             self._paint_caption(painter, opt, ink, enabled, pressed, checked, hovered)
 
     def _paint_caption(self, painter, opt, ink, enabled, pressed, checked, hovered):
@@ -248,65 +227,11 @@ class ChromeHeader(QFrame):
 
 
     def _paint_porcelain(self):
-        width, height = self.width(), self.height()
+        # No decorative ribbons behind action labels. One subtle brand rule.
         with QPainter(self) as painter:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            rect = QRectF(self.rect())
-            mist = QLinearGradient(rect.topLeft(), rect.bottomRight())
-            mist.setColorAt(0, QColor("#FBFDFF"))
-            mist.setColorAt(.65, QColor("#F5F8FF"))
-            mist.setColorAt(1, QColor("#EEF0FF"))
-            painter.fillRect(rect, mist)
-            painter.fillRect(QRectF(0, height - 1, width, 1), QColor("#C8D7F1"))
-            # A quiet double signal below the wordmark, leaving button hit
-            # targets and status rows unchanged.
-            edge = height - 3.7
-            led = QLinearGradient(12, edge, 209, edge)
-            for stop, color in ((0, "#17A5CD"), (.52, "#5483E7"), (1, "#A377E8")):
-                led.setColorAt(stop, QColor(color))
-            top_line = QPainterPath(QPointF(15, edge))
-            top_line.cubicTo(67, edge, 70, edge - 3, 94, edge - 3)
-            top_line.cubicTo(129, edge - 3, 142, edge, 203, edge)
-            painter.setPen(QPen(QBrush(led), 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            painter.drawPath(top_line)
-            if width >= 1200:
-                # Tapered layers taken from the icon's silhouette, not lifted
-                # image pixels. At compact widths they are deliberately absent.
-                painter.save()
-                painter.translate(width - min(286, width - 1085), 0)
-                span = min(286, width - 1085)
-                painter.scale(span / 280, height / 74)
-                front = QPainterPath(QPointF(2, 55))
-                front.cubicTo(56, 56, 80, 49, 114, 27)
-                front.cubicTo(150, 3, 172, 7, 208, 15)
-                front.cubicTo(237, 21, 256, 15, 288, -5)
-                front.lineTo(288, 21)
-                front.cubicTo(255, 37, 236, 40, 201, 33)
-                front.cubicTo(162, 25, 148, 31, 119, 46)
-                front.cubicTo(79, 67, 38, 68, 2, 60)
-                front.closeSubpath()
-                ribbon = QLinearGradient(3, 56, 285, 12)
-                for t, color in ((0, "#EEF8FD"), (.42, "#C1E2F8"), (.76, "#BBC9F6"), (1, "#BAC5F4")):
-                    ribbon.setColorAt(t, QColor(color))
-                painter.fillPath(front, ribbon)
-
-                echo = QPainterPath(QPointF(55, 69))
-                echo.cubicTo(112, 65, 133, 42, 170, 43)
-                echo.cubicTo(211, 43, 221, 57, 261, 43)
-                echo.cubicTo(273, 39, 282, 33, 288, 29)
-                echo.lineTo(288, 47)
-                echo.cubicTo(256, 69, 227, 64, 192, 57)
-                echo.cubicTo(155, 50, 138, 61, 105, 70)
-                echo.cubicTo(86, 75, 68, 74, 55, 73)
-                echo.closeSubpath()
-                phase = QLinearGradient(59, 67, 283, 38)
-                for t, color in ((0, "#F0F5FF"), (.51, "#D9D7FA"), (1, "#C9B7F2")):
-                    phase.setColorAt(t, QColor(color))
-                painter.fillPath(echo, phase)
-                painter.setBrush(QColor("#F9FBFF"))
-                painter.setPen(QPen(QColor("#93A9E8"), 1.4))
-                painter.drawEllipse(QPointF(234, 29), 4.7, 4.7)
-                painter.restore()
+            painter.fillRect(self.rect(), QColor(LIGHT["surface"]))
+            painter.fillRect(QRectF(0, self.height()-1, self.width(), 1), QColor(LIGHT["border"]))
+            painter.fillRect(QRectF(0, self.height()-2, 112, 2), QColor(LIGHT["primary"]))
 
 
 class TraceRule(QWidget):

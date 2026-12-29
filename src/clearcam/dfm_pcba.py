@@ -109,29 +109,39 @@ def _side(board, side, get, emit, pair, edge, process, candidates):
     pads = [f for f in get(copper) if f.flash is not None]
     surfaces = [f.surface() for f in pads]
     tree = STRtree(surfaces)
+    from .dfm_pad_master import match_master
+    master=board.reported_pad_masters.get("top" if side=="顶层" else "bottom")
+    pad_master=match_master(master,list(zip(surfaces,[f.flash for f in pads]))) if master else None
+    master_ids={i for i,_,_ in pad_master.matched} if pad_master and pad_master.complete else set()
     windows = []
     if mask and mask.file_polarity=="negative":
         windows = [f.surface() for f in get(mask)]
     window_tree = STRtree(windows)
     holes, dip, exposed, smt, openings = [], [], [], [], []
     used = set()
-    levels = [l.copper_level for l in board.layers if l.kind in ("顶层线路","内层线路","底层线路")]
+    exposed_smt = []
+    from .dfm_drill_report import review_drill_geometry,review_copper,straight_slots,native_mixed_through,verified_native_slots
+    review_layers=review_copper(board)
+    levels = [l.copper_level for l in review_layers]
     n = len(levels)
     stack = (n>=2 and set(levels)==set(range(1,n+1)) and
-             any(l.kind=="顶层线路" and l.copper_level==1 for l in board.layers) and
-             any(l.kind=="底层线路" and l.copper_level==n for l in board.layers))
+             any(l.kind=="顶层线路" and l.copper_level==1 for l in review_layers) and
+             any(l.kind=="底层线路" and l.copper_level==n for l in review_layers))
     rejected = 0
     drills = []
-    for d in board.layers:
-        if d.kind!="钻孔":
-            continue
+    for d in review_drill_geometry(board):
         valid = (stack and d.drill_plated is True and d.drill_depth=="through"
                  and d.drill_span==(1,n) and circles(d)
-                 and (not d.file_function or d.file_function[:4]==("plated","1",str(n),"pth")))
+                 and (not d.file_function or d.file_function[:4]==("plated","1",str(n),"pth") or native_mixed_through(d,1,n)))
+        if straight_slots(d) and (d.reported_drill_plating and d.reported_drill_through or stack and verified_native_slots(d,n)):
+            # Confirmed slots obstruct SMT candidates, but are not inferred DIP pads.
+            drills.extend((_shape(obj),False,d.name) for obj in d.draws)
+            continue
         if not circles(d):
             raise ValueError("钻孔含槽、警告或未知图形，无法排除孔位冲突")
         for flash in d.flashes:
-            component_hole = flash.aperture.pad_function in ("","COMPONENTDRILL")
+            component_hole = (d.native_drill_function.get(flash.aperture.code)=="component"
+                              if d.native_drill_dialect else flash.aperture.pad_function in ("","COMPONENTDRILL"))
             drills.append((_shape(flash),valid and component_hole,d.name))
     hole_shapes = [h.surface() for h,_,_ in drills]
     hole_tree = STRtree(hole_shapes)
@@ -167,20 +177,23 @@ def _side(board, side, get, emit, pair, edge, process, candidates):
             i = match(shape)
             if (i is None or pads[i].flash.aperture.pad_function not in ("","SMDPAD","BGAPAD")
                     or len(hole_tree.query(surfaces[i],predicate="intersects"))
-                    or (mask and not visible(i))):
+                    or (mask and not visible(i) and not (i in master_ids and mask.file_polarity==""))):
                 rejected += 1
                 continue
             # Untagged flashes need independent corroboration. A large
             # rectangular fill underneath a small paste flash is not a pad.
             if not pads[i].flash.aperture.pad_function and not (
+                    i in master_ids and shape.covers(pads[i].core.centroid) or
                     shape.equals(surfaces[i]) or (mask and visible(i)
                     and shape.covers(pads[i].core.centroid))):
                 rejected += 1
                 continue
             tag = f"{paste.name} 锡膏匹配 {copper.name} 独立闪光焊盘"
+            if i in master_ids:tag += " + Pad Master精确匹配"
             openings.append((opening,tag))
             if i not in used:
                 smt.append((pads[i],tag))
+                if mask and mask.file_polarity=="negative" and visible(i):exposed_smt.append((pads[i],tag))
                 used.add(i)
     note = "仅候选，未确认位号或实际装配。"
     if not mask or mask.file_polarity!="negative":
@@ -189,6 +202,7 @@ def _side(board, side, get, emit, pair, edge, process, candidates):
         note += "部分插件焊盘未验证完整暴露，未用于波峰焊候选。"
     if any(f.approximate for f,_ in smt+dip+openings):
         note += "圆边裁剪近似。"
+    if pad_master:note += f" Pad Master {len(pad_master.matched)}/{pad_master.count}精确匹配；不推断引脚或装配。"
     emit("evidence",f"SMT {len(smt)}，DIP {len(dip)}，未映射孔或开窗 {rejected}。"
          "需同面锡膏与唯一铜闪光、明确通孔跨度及 ComponentPad，过孔和未知孔排除。"+note,side)
     candidates[side] = [(f,"焊盘候选 "+tag) for f,tag in smt+dip]
@@ -208,7 +222,7 @@ def _side(board, side, get, emit, pair, edge, process, candidates):
         # Only openings with full mask evidence are eligible on this face.
         pair("wave_gap",side,exposed,None,wave+" 插件相邻。")
         if smt:
-            pair("wave_gap",side,exposed,smt,wave+" 插件与贴片相邻。")
+            if exposed_smt:pair("wave_gap",side,exposed,exposed_smt,wave+" 插件与贴片相邻。")
     elif dip or selected:
         emit("wave_gap","需明确插件焊盘和相邻暴露焊盘、负极性阻焊图。"+wave,side)
 

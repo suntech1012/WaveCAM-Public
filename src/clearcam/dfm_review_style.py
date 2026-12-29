@@ -2,8 +2,11 @@
 from PySide6.QtCore import Qt, QPointF, QRectF
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget, QPushButton, QLabel, QHBoxLayout
+from string import Template
+from .ui_theme import LIGHT, SPACE
 from .dfm import BASE, NAMES
-from .dfm_batch_ai import RISK, NEEDS_HUMAN
+from .dfm_batch_ai import RISK, NEEDS_HUMAN, RISK_STATES
+from .dfm_ai_evidence import AI_PENDING,AI_OK,AI_BAD
 
 METRICS = (("measured","实测项","#1759b1"),("risks","风险 / 问题","#c03732"),
            ("review","待复核","#985706"),("unset","未配置","#526481"),
@@ -28,20 +31,50 @@ def category(name, hint=""):
 
 def bucket(display):
     _,_,state,ai,manual,_ = display
-    if manual=="人工确认不符合" or ai==RISK or state in (
-            "问题","异常","几何异常","提示","警示","风险候选","风险提示"):
+    if manual=="人工确认不符合" or ai in RISK_STATES or state in (
+            "问题","异常","几何异常","提示","警示","风险候选","风险提示","规则判定不符合"):
         return "risks"
-    if manual=="不适用" or state=="不适用":
+    if manual=="不适用" or state in ("不适用","条件不适用","本条件不适用"):
         return "na"
     if manual=="人工确认符合":
         return "ok"
+    if state==AI_PENDING and ai==AI_OK:return "ok"
     if ai in NEEDS_HUMAN:
         return "review"
     if state=="未配置":
         return "unset"
-    if state in ("范围内未见异常","达到名义阈值","通过","符合"):
+    if state in ("范围内未见异常","达到名义阈值","通过","符合","规则判定符合"):
         return "ok"
     return "review"
+
+
+def unresolved(display):
+    """A risk candidate, missing input or incomplete algorithm is not closed."""
+    _,_,state,ai,manual,_=display
+    if manual in ("人工确认符合","人工确认不符合","不适用"):return False
+    if state in ("规则判定符合","规则判定不符合","条件不适用","本条件不适用","不适用"):
+        return False
+    if state==AI_PENDING and ai in (AI_OK,AI_BAD):return False
+    if ai in NEEDS_HUMAN:return True
+    return bucket(display) in ("review","unset","risks")
+
+
+def criterion_groups(entries):
+    """Distinct review criteria vs individual geometry records.
+    A criterion is unresolved if ANY underlying record is unresolved.
+    Local catalog rows keep immutable indexes, including identical titles.
+    """
+    groups={}
+    for key,display,meta in entries:
+        identity=(key if key[0]=="local" else
+                  (display[0],display[1],*meta[5:9]))
+        groups.setdefault(identity,[]).append((key,display,meta))
+    return groups
+
+
+def rule_stats(entries):
+    groups=criterion_groups(entries)
+    return len(groups),sum(any(unresolved(d) for _,d,_ in records) for records in groups.values())
 
 
 class BoardMark(QWidget):
@@ -75,60 +108,55 @@ class Metric(QPushButton):
         self.setAutoDefault(False)
         self.setAccessibleName(title)
         box = QHBoxLayout(self)
-        box.setContentsMargins(12,6,12,6)
-        box.setSpacing(5)
+        box.setContentsMargins(SPACE["md"], SPACE["sm"], SPACE["md"], SPACE["sm"])
+        box.setSpacing(SPACE["xs"])
         self.caption = QLabel(title)
         self.count = QLabel("—")
         self.count.setStyleSheet(f"font-size:22px;font-weight:bold;color:{color};")
         for label in (self.caption,self.count):
             label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             box.addWidget(label)
-        self.caption.setStyleSheet("color:#405674;font-weight:600;")
+        self.caption.setStyleSheet(f"color:{LIGHT['muted']};font-weight:600;")
         box.insertStretch(1)
 
     def sizeHint(self):
         return self.layout().sizeHint()
 
 
-STYLE = """
-QDialog#dfmReview, QWidget#reviewBody, QScrollArea { background:#eff3f9; }
-QWidget { color:#203652; font-family:"Microsoft YaHei UI","Segoe UI"; }
+STYLE = Template("""
+QDialog#dfmReview, QWidget#reviewBody, QScrollArea { background:$bg; }
+QWidget { color:$ink; font-family:"Microsoft YaHei UI","Segoe UI"; font-size:14px; }
 QLabel,QCheckBox { background:transparent; }
-QFrame#banner { background:#102947; border:none; }
-#banner QLabel,#banner QCheckBox { color:#d3e4fa; }
-#banner #headline { color:white; font-size:21px; font-weight:bold; }
-#banner #dfmSummary { color:#a8d7ff; font-weight:600; }
-QPushButton,QComboBox { background:white; border:1px solid #cad5e3; border-radius:5px;
- padding:6px 11px; color:#243f60; }
-QPushButton:hover,QComboBox:hover { background:#eef6ff; border-color:#5794db; }
-QPushButton:focus,QComboBox:focus { border-color:#2b75d3; }
-QPushButton:checked { background:#dfedff; color:#144d93; }
-QPushButton:disabled { background:#edf1f7; color:#8494aa; border-color:#dbe3ee; }
-QPushButton#dfmStart { background:#1769df; color:white; font-weight:bold; padding:9px 25px;
- border:1px solid #529cff; font-size:15px; }
-QPushButton#dfmStart:hover { background:#267df6; }
-QPushButton#dfmStart:disabled { background:#456889; }
-QPushButton#closeReview { background:#1d395a; color:white; border-color:#45617e; }
-QPushButton[metric="true"] { border-radius:6px; padding:0; }
-QPushButton[metric="true"]:checked { border:2px solid #2a6ed0; background:#edf5ff; }
+QFrame#banner { background:$surface; border:none; border-bottom:1px solid $border; }
+#banner QLabel,#banner QCheckBox { color:$muted; }
+#banner #headline { color:$ink; font-size:22px; font-weight:700; }
+#banner #dfmSummary { color:$focus; font-weight:600; }
+QPushButton,QComboBox { background:$surface; border:1px solid $border; border-radius:4px; padding:6px 10px; color:$ink; }
+QPushButton:hover,QComboBox:hover { background:$hover; border-color:$accent_border; }
+QPushButton:focus,QComboBox:focus { border-color:$focus; }
+QPushButton:checked { background:$accent; color:$focus; }
+QPushButton:disabled { background:$disabled_bg; color:$disabled; border-color:$border; }
+QPushButton#dfmStart { background:$primary; color:white; font-weight:700; padding:8px 20px; border:1px solid $primary; font-size:15px; }
+QPushButton#dfmStart:hover { background:$primary_hover; }
+QPushButton#dfmStart:disabled { background:$disabled; border-color:$disabled; }
+QPushButton#closeReview { background:$surface; color:$muted; border-color:$border; }
+QPushButton[metric="true"] { border-radius:4px; padding:0; background:$surface; }
+QPushButton[metric="true"]:checked { border:2px solid $primary; background:$accent; }
 QComboBox { padding-right:20px; }
-QComboBox QAbstractItemView { background:white;color:#203652;selection-background-color:#deebff;selection-color:#184b99; }
-QFrame#tools, QFrame#emptyBox { background:white; border:1px solid #d6dfeb; border-radius:6px; }
-QLabel#ready { color:#365779; font-weight:600; }
-QLabel#emptyTitle { color:#163b68; font-weight:bold; font-size:20px; }
-QLabel#emptyHint, QLabel#filterCount { color:#566f90; }
-QTabBar::tab { background:transparent; padding:8px 12px; color:#465c79; border-bottom:3px solid transparent; }
-QTabBar::tab:selected { font-weight:bold; color:#175dc0; border-bottom-color:#176be5; }
-QTabBar::tab:hover { background:#e1ebfa; }
-QTableWidget#dfmUnifiedResults { background:white; alternate-background-color:#f7faff;
- color:#1c334f; border:1px solid #ced9e6; selection-background-color:#daeaff; selection-color:#123b74; }
-#dfmUnifiedResults::item { border:none; border-bottom:1px solid #e6ecf4; padding:0 8px; }
-#dfmUnifiedResults::item:hover { background:#eaf3ff; }
-#dfmUnifiedResults QHeaderView::section { background:#e3ebf6; color:#2f4966; padding:7px;
- font-weight:600; border:0; border-right:1px solid #cfdae9; border-bottom:1px solid #c6d4e6; }
-QPlainTextEdit#dfmEvidence { background:white; color:#193654; border:1px solid #ced9e6;
- border-left:4px solid #2777d7; padding:5px; }
-QScrollBar:vertical {background:#f1f5fa;width:13px;}
-QScrollBar::handle:vertical {background:#b3c4da;min-height:26px;border-radius:5px;}
+QComboBox QAbstractItemView { background:$surface;color:$ink;selection-background-color:$selected;selection-color:$focus; }
+QFrame#tools, QFrame#emptyBox { background:$surface; border:1px solid $border; border-radius:4px; }
+QLabel#ready { color:$muted; font-weight:600; }
+QLabel#emptyTitle { color:$ink; font-weight:700; font-size:20px; }
+QLabel#emptyHint, QLabel#filterCount { color:$muted; }
+QTabBar::tab { background:transparent; padding:8px 12px; color:$muted; border-bottom:3px solid transparent; }
+QTabBar::tab:selected { font-weight:700; color:$primary; border-bottom-color:$primary; }
+QTabBar::tab:hover { background:$hover; }
+QTableWidget#dfmUnifiedResults { background:$surface; alternate-background-color:$panel; color:$ink; border:1px solid $border; selection-background-color:$selected; selection-color:$ink; }
+#dfmUnifiedResults::item { border:none; border-bottom:1px solid $divider; padding:0 8px; }
+#dfmUnifiedResults::item:hover { background:$hover; }
+#dfmUnifiedResults QHeaderView::section { background:$header; color:$ink; padding:8px; font-weight:600; border:0; border-right:1px solid $border; border-bottom:1px solid $border; }
+QPlainTextEdit#dfmEvidence { background:$surface; color:$ink; border:1px solid $border; border-left:4px solid $primary; padding:8px; }
+QScrollBar:vertical {background:$bg;width:12px;}
+QScrollBar::handle:vertical {background:#B6C1CF;min-height:28px;border-radius:4px;}
 QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0;}
-"""
+""").substitute(**LIGHT)

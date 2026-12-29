@@ -24,7 +24,7 @@ from .overview import raster_overview
 from .panel import PanelInfo, detect_panel, display_pitch
 from .render import LayerGeometry, LayerRenderer, sort_layers
 from .vias import classify_vias
-from .simulate import FINISH_PRESETS, MASK_PRESETS, compose_image, export_png, simulation_notes
+from .simulate import FINISH_PRESETS, MASK_PRESETS, compose_image, export_png, simulation_notes, material_bounds
 
 BACKGROUND_DARK = "#000000"   # AD20 2D 默认工作区背景（Board Area Color = 黑）
 BACKGROUND_LIGHT = "#ffffff"  # 白底模式
@@ -134,6 +134,7 @@ class GerberCanvas(QWidget):
         self._measure_cursor: QPointF | None = None
         self._measure_hover: MeasuredHole | None = None
         self._panel_info: PanelInfo | None = None
+        self._material_overlay_bounds = None
         self._via_points: set[tuple[float, float]] | None = None   # drill hits that are vias (过孔), per board
         self._panning = False
         self._last_mouse = QPointF()
@@ -163,6 +164,7 @@ class GerberCanvas(QWidget):
         self._measure_hover = None
         self._hole_hover_index = None
         self._panel_info = detect_panel(board)
+        self._material_overlay_bounds = None
         self._overview_scale = None
         self._overview_buffers.clear()
         self._via_points = None
@@ -935,7 +937,12 @@ class GerberCanvas(QWidget):
             painter.drawText(QRectF(16, y, max(1, self.width() - 32), height), align, message)
 
     def _paint_overlay(self, painter: QPainter) -> None:
-        bounds = self.board.bounds
+        if self.view_mode in {"sim","simple"}:
+            if self._material_overlay_bounds is None:
+                self._material_overlay_bounds = material_bounds(self.board)
+            bounds = self._material_overlay_bounds
+        else:
+            bounds = self.board.bounds
         font = painter.font()
         font.setPointSize(9)
         painter.setFont(font)

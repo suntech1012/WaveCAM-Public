@@ -1,45 +1,33 @@
-# WaveCAM
+# WaveCAM 1.5.0 · 2026-12-29 public engineering preview
 
-Local-first Windows PCB/PCBA CAM and DFM workbench. View Gerber and Excellon manufacturing data; preview PCB appearance, design panel arrangements, compare revision geometry, and review manufacturability.
+Local-first Windows PCB/PCBA CAM and DFM workbench. Gerber and Excellon viewing, panel design and export, revision comparisons, nominal DFM and offline 3D reference viewing.
 
-## Version 1.5.0
+## What's new
 
-- Ordered copper surface geometry, same-layer copper spacing, solder-mask web, layer-level annular ring, and copper-to-board-edge measurement.
-- SMT and DIP/wave-solder pad clearance screening; optional BOM and placement data for body-clearance analysis.
-- ICT, depaneling, coating and planar rework access checks with explicit process geometry.
-- Unified DFM review window with a single Start Review action, optional AI, category filters, measured values, limits, evidence, and CSV export.
+- Compact panel settings, reusable presets, postage-stamp holes, curved/diagonal bridges, Mark and locating-hole editing, orientation-aware panel export.
+- 3D bare-board and panel geometry with hole/slot rendering and offline reference models; optional three-source Gerber/BOM/CPL matching when independently verified evidence is available.
+- Algorithm-first nominal DFM screening, including certified macro geometry. Missing evidence and unset limits are not treated as passing.
 
-Results are engineering screening, not IPC acceptance, full electrical DRC, or production certification. Missing evidence is explicitly marked. The default rules contain no vendor or employer-specific manufacturing checklist or threshold set.
+The matching private engineering build passed 1465 source tests on Windows (10 skipped) and frozen-program checks. This independent public source snapshot also passed 1465 tests on Linux (10 skipped), using a synthetic scope-test catalog instead of private rules. Visual models and nominal measurements are not production acceptance, IPC certification, board-fabricator validation or complete electrical DRC.
 
-## Windows download
+## Windows
 
-[Download WaveCAM 1.5.0 Windows x64](https://github.com/suntech1012/WaveCAM-Public/releases/tag/v1.5.0). Extract the portable ZIP and run WaveCAM.exe on Windows 10/11 (64-bit); keep its _internal folder intact. This is an unsigned build. The matching open-source library source archive and SHA-256 checksums are available on the same release page. [Binary licenses and build information](BINARY-LICENSES.md).
+The [new public source preview](https://github.com/suntech1012/WaveCAM-Public/releases/tag/v1.5.0-20261229-public-preview) is available in this repository. The previous public [v1.5.0 Windows x64 release](https://github.com/suntech1012/WaveCAM-Public/releases/tag/v1.5.0) remains available. The new 3D Windows portable binary is being separately reviewed for its bundled dependency notices and corresponding-source obligations before public redistribution. It must remain an unsigned engineering preview.
 
 ## Run from source
 
-Requires Python 3.10+ on Windows.
+Python 3.10+ (the frozen Windows build used Python 3.13).
 
-~~~powershell
+```powershell
 py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 .\.venv\Scripts\python.exe -m clearcam samples\dfm_acceptance
-~~~
+```
 
-Open DFM review from the Analysis menu, import any process checklist you are authorized to use, optionally add BOM or process geometry, then click Start Review. The included board and tests use synthetic fixtures. See [PCBA-POST.md](PCBA-POST.md) for optional JSON input geometry.
+For direct original-color STEP references, install the optional `direct` dependencies and select a verified local KiCad 10.0.4 footprint/STEP cache. The isolated shared geometry/matching modules used by WaveCAM are included under `src/clearcam/_sop` with the index and its separate KiCad attribution. The standalone SOP Studio application, company templates, company manufacturing rule files, production data, keys and private repository history are not included. For 3D, use `packaging/build_windows.ps1 -Enable3D`, optionally `-DirectRuntime` with verified OCP wheel contents. The ordinary build remains available with no direct-model runtime.
 
-Optional AI requires a configured model endpoint; review the confirmation dialog and send only materials you are authorized to disclose.
+Use only authorized inputs. AI is optional and requires an explicitly configured endpoint. Review data disclosure before any model request. See [PCBA-POST.md](PCBA-POST.md) for optional JSON geometry.
 
-## Build
+## Licenses
 
-~~~powershell
-.\.venv\Scripts\python.exe -m pip install pyinstaller
-.\packaging\build_windows.ps1 -Python .\.venv\Scripts\python.exe
-~~~
-
-The build script creates and tests a local Windows executable. Third-party Python, Qt/PySide6, Shapely and other dependencies have their own licenses. Public executable distribution requires the applicable dependency notices and source-access arrangements. This repository does not include internal rule files, real PCB/BOM data, or private project history.
-
-## License
-
-The original public-edition source is licensed under [Apache-2.0](LICENSE). Third-party components retain their respective licenses; see [THIRD-PARTY.md](THIRD-PARTY.md). Private rule packages, employer data, and private repository history are explicitly excluded from this publication.
-
-
+Original public WaveCAM source is [Apache-2.0](LICENSE); see [NOTICE](NOTICE), [THIRD-PARTY.md](THIRD-PARTY.md), and the [KiCad index attribution](src/clearcam/_sop/modeling/README.md). Third-party modules retain their own licenses. No employer rules or standards text have been incorporated as public thresholds.

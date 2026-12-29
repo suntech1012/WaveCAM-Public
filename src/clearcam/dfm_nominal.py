@@ -26,57 +26,89 @@ def nominal_drill(drills):
     return replace(layer, warnings=[], drill_depth="through")
 
 
-def _segments(draw):
+def _segments(draw, error=ARC_ERROR, budget=1800):
     a = draw.start.x, draw.start.y
     b = draw.end.x, draw.end.y
-    if not all(map(math.isfinite, (*a,*b))):
-        raise ValueError
+    if type(draw.arc) is not bool or not all(map(math.isfinite, (*a,*b))):
+        raise ValueError("走线坐标或插值无效")
     if not draw.arc:
+        if draw.center is not None:
+            raise ValueError("直线含圆心")
         return [a,b]
     c = draw.center
-    if c is None:
-        raise ValueError
+    if c is None or not all(map(math.isfinite, (c.x, c.y))) or type(draw.clockwise) is not bool:
+        raise ValueError("圆弧参数无效")
     radius = math.hypot(a[0]-c.x,a[1]-c.y)
-    if not 0 < radius < 100000 or abs(radius-math.hypot(b[0]-c.x,b[1]-c.y)) > ARC_ERROR:
-        raise ValueError
+    mismatch = abs(radius-math.hypot(b[0]-c.x,b[1]-c.y))
+    if not 0 < radius < 100000 or mismatch > min(error/2, radius*5e-3):
+        raise ValueError("圆弧半径不一致")
     start = math.atan2(a[1]-c.y,a[0]-c.x)
     finish = math.atan2(b[1]-c.y,b[0]-c.x)
     sign = -1 if draw.clockwise else 1
     span = (sign*(finish-start)) % math.tau
-    if span < 1e-9:
+    if a == b:
         span = math.tau
-    step = min(math.pi/8, 2*math.acos(max(-1.,1-ARC_ERROR/radius)))
+    elif min(span, math.tau-span) < 1e-12:
+        raise ValueError("圆弧方向不明确")
+    # Reserve part of the sagitta budget for endpoint rounding.
+    step = min(math.pi/8, 2*math.acos(max(-1.,1-(error-mismatch)/radius)))
     n = math.ceil(span/step)
-    if n > 1800:
-        raise ValueError
+    if n > budget:
+        raise ValueError("圆弧离散超出预算")
     return [a]+[(c.x+radius*math.cos(start+sign*span*i/n),
                   c.y+radius*math.sin(start+sign*span*i/n)) for i in range(1,n)]+[b]
 
 
-def nominal_contours(board):
+def nominal_contours(board, *, diagnostics=None):
     layers = [l for l in board.layers if l.kind=="板框"]
     explicit = [l for l in layers if l.file_function[:1]==("profile",)]
-    selected = explicit or layers
+    selected = [board.confirmed_dfm_profile] if board.confirmed_dfm_profile is not None else explicit or layers
     if len(selected)!=1:
         return None
     l=selected[0]
-    if l.negative or serious_warnings(l) or l.flashes or l.regions or not 1<=len(l.draws)<=400:
+    if (l.negative or l.file_polarity not in ("", "positive") or serious_warnings(l)
+            or l.flashes or l.regions or not 1<=len(l.draws)<=400):
         return None
+    parts = []
+    errors = []
+    seen = set()
     try:
-        parts=[_segments(d) for d in l.draws if d.polarity=="D"]
-    except (ValueError, ArithmeticError):
+        l.verified_paint_order()
+        for d in l.draws:
+            if d.polarity != "D":
+                return None
+            seg = _segments(d)
+            a, b = seg[0], seg[-1]
+            if a == b:
+                if not d.arc:
+                    return None
+                token = ("circle", d.center, math.dist(a, (d.center.x, d.center.y)))
+            else:
+                # Reverse traversal of the same arc also reverses its direction.
+                token = (min(a,b), max(a,b), d.center, d.arc and (d.clockwise ^ (a>b)))
+            if token not in seen:
+                seen.add(token)
+                parts.append(seg)
+                # The angular cap also bounds sagitta on very small circles.
+                if d.arc:
+                    center = (d.center.x, d.center.y)
+                    r = math.dist(a, center)
+                    errors.append(min(ARC_ERROR, r*(1-math.cos(math.pi/16))
+                                      + abs(r-math.dist(b, center))))
+                else:
+                    errors.append(0.)
+    except (ValueError, ArithmeticError, TypeError, AttributeError):
         return None
-    if len(parts)!=len(l.draws) or sum(map(len,parts))>2200:
+    if sum(map(len,parts))>2200:
         return None
-    def key(p):
-        return round(p[0],5), round(p[1],5)
     graph=defaultdict(list)
     for i,seg in enumerate(parts):
-        graph[key(seg[0])].append(i)
-        graph[key(seg[-1])].append(i)
+        graph[seg[0]].append(i)
+        graph[seg[-1]].append(i)
     # Legacy outlines can have tiny plotting gaps. Only show nominal numbers when
     # every loose endpoint has one unambiguous partner; never change source CAM.
     joins = []
+    gap_details = []
     if any(len(ids)!=2 for ids in graph.values()):
         if any(len(ids)>2 for ids in graph.values()):
             return None
@@ -86,58 +118,151 @@ def nominal_contours(board):
         pairs = {a:[b for b in ends if a!=b and math.dist(a,b)<=.030] for a in ends}
         if any(len(bs)!=1 for bs in pairs.values()):
             return None
-        original = {key(q):q for seg in parts for q in (seg[0],seg[-1])}
+        # Join only mutual unique endpoints. Snap to midpoint in the *nominal*
+        # calculation, replacing an artificial backtracking connector with a
+        # bounded endpoint displacement. Never alter source CAM or claim exactness.
+        snaps={}
         for a,bs in pairs.items():
             b=bs[0]
-            if a>b:
-                continue
-            joins.append(math.dist(original[a],original[b]))
-            i=len(parts)
-            parts.append([original[a],original[b]])
-            graph[a].append(i)
-            graph[b].append(i)
+            if a>b:continue
+            distance=math.dist(a,b)
+            joins.append(distance)
+            gap_details.append((a,b,distance))
+            mid=((a[0]+b[0])/2,(a[1]+b[1])/2)
+            snaps[a]=snaps[b]=mid
+        graph=defaultdict(list)
+        for i,seg in enumerate(parts):
+            for j in (0,-1):
+                point=seg[j]
+                if point in snaps:
+                    seg[j]=snaps[point]
+                    errors[i]+=math.dist(point,seg[j])
+            graph[seg[0]].append(i)
+            graph[seg[-1]].append(i)
+        if any(len(ids)!=2 for ids in graph.values()):return None
     used=set()
     loops=[]
+    edges=[]
     for i,path in enumerate(parts):
         if i in used:
             continue
         used.add(i)
         loop=path.copy()
-        start=key(loop[0])
-        while key(loop[-1])!=start:
-            next_id=next((v for v in graph[key(loop[-1])] if v not in used),None)
+        tolerances = [errors[i]] * (len(path)-1)
+        while loop[-1] != loop[0]:
+            next_id=next((v for v in graph[loop[-1]] if v not in used),None)
             if next_id is None:
                 return None
             seg=parts[next_id]
-            if key(seg[0])!=key(loop[-1]):
+            if seg[0] != loop[-1]:
                 seg=seg[::-1]
             loop.extend(seg[1:])
+            tolerances.extend([errors[next_id]] * (len(seg)-1))
             used.add(next_id)
         if len(loop)<4:
             return None
-        loop[-1]=loop[0]
-        loops.append(loop)
-    edges=[]
-    for lid, loop in enumerate(loops):
-        for i,(a,b) in enumerate(zip(loop,loop[1:])):
-            if math.dist(a,b)<=1e-8:
+        # Adjacent edges are skipped by the intersection scan below.
+        for k,(b,c) in enumerate(zip(loop,loop[1:])):
+            a = loop[k-1] if k else loop[-2]
+            if math.dist(b,c)<=1e-8:
                 return None
-            edges.append((a,b,lid,i,len(loop)-1))
+            if math.dist(c, point_segment_closest(c,a,b)) < 1e-8 or (
+                    math.dist(a, point_segment_closest(a,b,c)) < 1e-8):
+                return None
+            edges.append((b,c,len(loops),k,len(loop)-1,tolerances[k]))
+        loops.append(loop)
     # Self-intersections, touching cutouts and overlapping contours are not reliable profiles.
     order=sorted(edges,key=lambda e:min(e[0][0],e[1][0]))
-    for i,(a,b,lid,k,n) in enumerate(order):
+    max_error=max((e[-1] for e in edges),default=ARC_ERROR)
+    for i,(a,b,lid,k,n,error) in enumerate(order):
         for j in range(i+1,len(order)):
-            c,d,lid2,k2,_=order[j]
-            if min(c[0],d[0])>max(a[0],b[0])+1e-7:
+            c,d,lid2,k2,_,other_error=order[j]
+            if min(c[0],d[0])>max(a[0],b[0])+error+max_error+1e-7:
                 break
             if lid==lid2 and ((k-k2)%n in (1,n-1)):
                 continue
-            if min(c[1],d[1])>max(a[1],b[1])+1e-7 or min(a[1],b[1])>max(c[1],d[1])+1e-7:
+            tolerance = error + other_error + 1e-7
+            if min(c[1],d[1])>max(a[1],b[1])+tolerance or min(a[1],b[1])>max(c[1],d[1])+tolerance:
                 continue
             x,y=segment_segment_closest(a,b,c,d)
-            if math.dist(x,y)<1e-7:
+            if math.dist(x,y)<=tolerance:
                 return None
+    if diagnostics is not None: diagnostics["gaps"]=tuple(gap_details)
     return loops, [(a,b) for a,b,*_ in edges], (len(joins),max(joins,default=0.0))
+
+
+
+def nominal_public_contours(board):
+    """Public nominal screening only; never alter production/assembly geometry."""
+    plain = nominal_contours(board)
+    if plain is not None:
+        return plain, ""
+    # Never override an explicit engineer selection, a preview-only board or an
+    # ambiguous profile. Original private guards stay in nominal_contours.
+    if board.confirmed_dfm_profile is not None or board.preview_only_reason:
+        return None, ""
+    candidates = [l for l in board.layers if l.kind == "板框"
+                  and l.file_function[:1] == ("profile",)]
+    if len(candidates) != 1:
+        return None, ""
+    layer = candidates[0]
+    if (layer.negative or layer.file_polarity not in ("", "positive")
+            or serious_warnings(layer) or layer.flashes
+            or not 1 <= len(layer.regions) <= 16
+            or not 1 <= len(layer.draws) <= 400):
+        return None, ""
+    try:
+        from shapely.geometry import Polygon, LineString
+        from shapely.ops import unary_union
+        from shapely.errors import GEOSException
+    except ImportError:
+        return None, ""
+    try:
+        if any(d.polarity != "D" or not d.aperture.is_round
+               or d.aperture.hole != 0 or d.aperture.macro_name
+               or d.aperture.macro_geometry or d.aperture.macro_parameters
+               or not math.isfinite(d.aperture.size_x)
+               or d.aperture.size_x <= 0
+               or d.aperture.size_x != d.aperture.size_y_or_x
+               for d in layer.draws):
+            return None, ""
+        layer.verified_paint_order()
+        stroke = replace(layer, regions=[], native_paint_order=None)
+        clone = replace(board, layers=[stroke if l is layer else l for l in board.layers])
+        result = nominal_contours(clone)
+        if result is None:
+            return None, ""
+        polygons = [Polygon(loop) for loop in result[0]]
+        if any(not p.is_valid or p.is_empty or p.area <= 0 for p in polygons):
+            return None, ""
+        # A duplicated outline must be covered by original straight strokes.
+        # A virtual gap or tessellated circular approximation is not proof.
+        native_straights = unary_union([
+            LineString([(d.start.x, d.start.y), (d.end.x, d.end.y)])
+            for d in layer.draws if not d.arc
+        ])
+        matched = set()
+        for region in layer.regions:
+            if region.polarity != "D" or len(region.contours) != 1:
+                return None, ""
+            contour = [(p.x, p.y) for p in region.contours[0]]
+            if (not 4 <= len(contour) <= 2200 or contour[0] != contour[-1]
+                    or not all(math.isfinite(v) for p in contour for v in p)):
+                return None, ""
+            polygon = Polygon(contour)
+            if (not polygon.is_valid or polygon.is_empty or polygon.area <= 0
+                    or any(a == b for a, b in zip(contour, contour[1:]))):
+                return None, ""
+            hits = [i for i, p in enumerate(polygons)
+                    if p.boundary.equals(polygon.boundary)]
+            if (len(hits) != 1 or hits[0] in matched
+                    or not native_straights.covers(polygon.boundary)):
+                return None, ""
+            matched.add(hits[0])
+        return result, (f"已核对 {len(matched)} 个 G36 区域与原始直线笔划闭环完全重合；"
+                        "仅用于名义净距，原始 CAM 未修改。")
+    except (ValueError, TypeError, ArithmeticError, AttributeError, GEOSException):
+        return None, ""
 
 
 def _inside(p, edges):
@@ -186,7 +311,7 @@ def _legacy_capsules(copper):
             yield layer.name, Point((a[0]+b[0])/2,(a[1]+b[1])/2), a, b, ap.size_x/2
 
 
-def copper_edge_measurement(outline, copper, cache=None):
+def copper_edge_measurement(outline, copper, cache=None, *, nominal_certified_macros=False):
     """Return the legacy nominal row plus a coverage or review message."""
     try:
         from .copper import build_copper, edge_minimum
@@ -198,6 +323,9 @@ def copper_edge_measurement(outline, copper, cache=None):
         if row:
             return row, f"未加载 Shapely，按原解析方法测量 {row[3]} 个正片铜图元。"
         return None, "缺少可用的 Shapely 2.x，无法完整测量铜层"
+    # Never read/write the strict cache from a public-only fallback.
+    if nominal_certified_macros:
+        cache = None
     indexes = []
     for layer in copper:
         original = layer
@@ -205,13 +333,21 @@ def copper_edge_measurement(outline, copper, cache=None):
             layer = replace(layer, warnings=[])
         index = cache.get(id(layer)) if cache is not None else None
         if index is None:
-            index = build_copper(layer)
+            index = build_copper(layer, nominal_certified_macros=True) if nominal_certified_macros else build_copper(layer)
             if cache is not None and original is layer:
                 cache[id(layer)] = index
         if index.error:
             return None, index.error
         indexes.append((layer.name, index))
-    return edge_minimum(outline, indexes)
+    row, note = edge_minimum(outline, indexes)
+    if row is not None and nominal_certified_macros:
+        rounded = sum(index.nominal_roundrects for _, index in indexes)
+        outlines = sum(index.nominal_outlines for _, index in indexes)
+        kinds = []
+        if rounded: kinds.append(f"{rounded} 个圆角矩形参数宏")
+        if outlines: kinds.append(f"{outlines} 个旋转轮廓参数宏（仅清理零长度重复点）")
+        if kinds: note += "已按原始宏语法核验 " + "、".join(kinds) + "；仅用于名义测量。"
+    return row, note
 
 
 def nominal_edge_rows(outline, holes, copper, mode):

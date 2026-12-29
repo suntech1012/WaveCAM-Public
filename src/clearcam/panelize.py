@@ -3,12 +3,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from math import isfinite
+import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .model import Aperture, Board, Draw, Flash, Layer, Point, Region
-from .macro_export import is_macro, polygon_record
-from .panelplan import MAX_BUILD_OBJECTS, PanelParams, PanelPlan, plan_panel
+from .macro_export import is_macro, macro_record
+from .parameter_macro import parameter_macro_record
+from .macro_transform import transform_macro
+from .panel_export_verify import verify_staged_layer
+from .panelplan import MAX_BUILD_OBJECTS, PanelParams, PanelPlan, cell_transform, copper_stack_error, plan_panel
 
 ARRAY_ENVELOPE_NAME = "panel_reference_envelope"
 
@@ -124,10 +128,7 @@ AP_FIDUCIAL_MASK = 1006
 
 def _point_map(box, dx, dy, alternate, mode):
     """First transform around the SOURCE centre, then translate exactly once."""
-    l, b, r, t = box
-    sx = -1 if alternate and mode != "flip_y" else 1
-    sy = -1 if alternate and mode != "flip_x" else 1
-    ox, oy = dx + (l+r if sx < 0 else 0), dy + (b+t if sy < 0 else 0)
+    sx, sy, ox, oy = cell_transform(box, dx, dy, alternate, mode)
     return lambda pt: Point(sx*pt.x + ox, sy*pt.y + oy), sx, sy
 
 
@@ -139,6 +140,10 @@ def _aperture_map(ap: Aperture, sx: int, sy: int) -> Aperture:
     shape = ap.shape.upper()
     if sx == sy == 1:
         return ap
+    if is_macro(ap):
+        # Unsupported cases remain export-blocked by the planner; leave their
+        # source representation intact for the preview only.
+        return transform_macro(ap,sx,sy) or ap
     if shape in RECTANGULAR_APERTURES:
         # Rectangle and obround are centrally symmetric. Reflecting either
         # axis reverses the angle modulo 180; a half-turn preserves the shape.
@@ -149,11 +154,60 @@ def _aperture_map(ap: Aperture, sx: int, sy: int) -> Aperture:
     return ap
 
 
+def _mechanical_layers(plan: PanelPlan) -> list[Layer]:
+    """Build generated mechanics from the plan alone. Never include input layers."""
+    layers = []
+    # Rails are laminate geometry, not blanket solder mask openings, copper or paste.
+    if plan.rails:
+        rail = _layer("panel_rails", "其他")
+        rail.regions.extend(_rect_region(*box) for box in plan.rails)
+        layers.append(rail)
+    array_reference = plan.array_reference_only
+    outline = (_layer(ARRAY_ENVELOPE_NAME, "其他") if array_reference
+               else _layer("panel_outline", "板框"))
+    edge = _circle_aperture(AP_COPPER_EDGE, 0.1)
+    if plan.route_proof:
+        outer = plan.route_proof.contours[0]
+        outline.draws.extend(Draw(a,b,edge) for a,b in zip(outer, outer[1:]+outer[:1]))
+    else:
+        outline.draws.extend(Draw(a,b,edge) for a,b in _rect_segments(*plan.panel))
+    layers.append(outline)
+    for name, pen in (("vcut", _circle_aperture(AP_VCUT, 0.1)),
+                      ("route", _circle_aperture(AP_ROUTER, plan.cut_width))):
+        toolpath = _layer("panel_"+name, "其他")
+        toolpath.draws.extend(Draw(a,b,pen) for a,b,k in plan.cuts if k == name)
+        if toolpath.object_count:
+            layers.append(toolpath)
+    if plan.tooling or plan.bites:
+        holes = Layer(name="panel_drill", kind="钻孔", drill_plated=False, drill_depth="through")
+        for coords, code, dia in ((plan.tooling, AP_TOOLING, plan.tooling_diameter),
+                                  (plan.bites, AP_MOUSE_BITE, plan.bite_diameter)):
+            pen = _circle_aperture(code, dia)
+            holes.flashes.extend(Flash(pt,pen) for pt in coords)
+        layers.append(holes)
+    return layers
+
+
 def build_panel(board: Board, params: PanelParams) -> PanelResult:
     """Build directly into physical destination layers (no temporary mapped layers)."""
     if params.alternate in {"flip_x", "flip_y", "column", "row"} and any(
             l.drill_depth in {"blind", "buried", "unknown"} for l in board.layers):
         raise ValueError("含盲埋孔或未确认钻孔跨度，暂不支持换面拼板；可选同面排列")
+    if not board.preview_only_reason:
+        from .panel_drills import split_native_through_drills
+        prepared=[]
+        drill_block=""
+        for source in board.layers:
+            if source.file_function[:1]==("mixedplating",) or source.native_drill_function:
+                split=split_native_through_drills(board,source)
+                if split is None:
+                    prepared.append(source)
+                    drill_block="原生钻孔镀性、用途或跨层未通过拆分复核，禁止保真生产导出"
+                else:
+                    prepared.extend(split)
+            else:prepared.append(source)
+        board=replace(board,layers=prepared,production_export_reason="；".join(
+            filter(None,(board.production_export_reason,drill_block))))
     plan = plan_panel(board, params)
     if plan.object_estimate > MAX_BUILD_OBJECTS:
         raise ValueError("完整拼板超出 200 万图元上限，请减小阵列数量")
@@ -173,6 +227,10 @@ def build_panel(board: Board, params: PanelParams) -> PanelResult:
     # Keep every file even if two inputs share a basename. An alternated cell
     # joins a matching opposite layer when unambiguous, never overwrites it.
     originals = [replace(src, draws=[], flashes=[], regions=[], render_cache=None,
+                         reported_drill_plating={}, reported_drill_through=False,
+                         native_drill_plating=dict(src.native_drill_plating) if src.native_drill_dialect=="wavecam_single" else {},
+                         native_drill_function=dict(src.native_drill_function) if src.native_drill_dialect=="wavecam_single" else {},
+                         native_drill_dialect=src.native_drill_dialect if src.native_drill_dialect=="wavecam_single" else "",
                          sim_cache=None, sim_material_cache=None, _bounds_snapshot=None,
                          display_name="", warnings=list(src.warnings),
                          native_paint_order=bytearray() if capture_order else None) for src in board.layers]
@@ -207,7 +265,7 @@ def build_panel(board: Board, params: PanelParams) -> PanelResult:
             # reverses arc handedness. A half-turn does not.
             cache = {}
             def aperture(ap):
-                if sx == sy == 1 or ap.shape.upper() not in ORIENTED_APERTURES:
+                if sx == sy == 1 or (ap.shape.upper() not in ORIENTED_APERTURES and not is_macro(ap)):
                     return ap
                 if ap not in cache:
                     cache[ap] = _aperture_map(ap, sx, sy)
@@ -223,30 +281,10 @@ def build_panel(board: Board, params: PanelParams) -> PanelResult:
                                   for reg in src.regions)
 
     layers = [layer for layer in layers if layer.object_count]
-    # Rails are laminate geometry, not blanket solder mask openings, copper or paste.
-    if plan.rails:
-        rail = _layer("panel_rails", "其他")
-        rail.regions.extend(_rect_region(*box) for box in plan.rails)
-        layers.append(rail)
-    array_reference = plan.array_reference_only
-    outline = (_layer(ARRAY_ENVELOPE_NAME, "其他") if array_reference
-               else _layer("panel_outline", "板框"))
-    edge = _circle_aperture(AP_COPPER_EDGE, 0.1)
-    outline.draws.extend(Draw(a,b,edge) for a,b in _rect_segments(*plan.panel))
-    layers.append(outline)
-    for name, pen in (("vcut", _circle_aperture(AP_VCUT, 0.1)),
-                      ("route", _circle_aperture(AP_ROUTER, plan.cut_width))):
-        toolpath = _layer("panel_"+name, "其他")
-        toolpath.draws.extend(Draw(a,b,pen) for a,b,k in plan.cuts if k == name)
-        if toolpath.object_count:
-            layers.append(toolpath)
-    if plan.tooling or plan.bites:
-        holes = Layer(name="panel_drill", kind="钻孔", drill_plated=False, drill_depth="through")
-        for coords, code, dia in ((plan.tooling, AP_TOOLING, plan.tooling_diameter),
-                                  (plan.bites, AP_MOUSE_BITE, plan.bite_diameter)):
-            pen = _circle_aperture(code, dia)
-            holes.flashes.extend(Flash(pt,pen) for pt in coords)
-        layers.append(holes)
+    # A failed irregular route has no corroborated panel outline. Do not
+    # introduce a fictitious rectangular profile, even in a blocked build.
+    if plan.profile.rectangular or plan.array_reference_only or plan.route_proof:
+        layers.extend(_mechanical_layers(plan))
     if plan.fiducials:
         for kind, name, code, diameter in (
             ("顶层线路", "fiducial_copper", AP_FIDUCIAL_COPPER, plan.fiducial_diameter),
@@ -279,6 +317,7 @@ def build_panel(board: Board, params: PanelParams) -> PanelResult:
             result.components.append(replace(component, refdes=f"{component.refdes}@{n}",
                                              x=point.x, y=point.y, rotation=angle % 360, side=side))
     result.preview_only_reason = board.preview_only_reason or incomplete
+    result.production_export_reason = board.production_export_reason
     return PanelResult(result, replace(params), plan.panel, plan)
 
 
@@ -418,7 +457,13 @@ def write_gerber(layer: Layer, path: str | Path, function: str = "Copper,L1,Top"
     for aperture in used:
         shape = aperture.shape.upper()
         if is_macro(aperture):
-            record = polygon_record(aperture)
+            proof=parameter_macro_record(aperture)
+            if proof:
+                record,args=proof
+                name=f"PanelVerifiedD{aperture.code}"
+                lines.extend((f"%AM{name}*{record}*%", f"%ADD{aperture.code}{name},{args}*%"))
+                continue
+            record = macro_record(aperture)
             if record is None:
                 raise ValueError(f"{layer.name} 含暂不支持的光圈（自定义光圈未验证可保真写回），未导出")
             name = f"PanelPolygonD{aperture.code}"
@@ -496,7 +541,24 @@ def write_excellon(layer: Layer, path: str | Path, *, generated_span: tuple[int,
                 role, suffix = ("Plated", "PTH") if plated else ("NonPlated", "NPTH")
                 lines.append(f";#@! TF.FileFunction,{role},{first},{last},{suffix}")
     lines.append("METRIC,TZ,000.000")
-    lines.extend(f"T{n:02d}C{dia:.6f}" for dia,n in tools.items())
+    purpose=None
+    if layer.native_drill_dialect=="wavecam_single":
+        used={o.aperture.code for o in layer.flashes+layer.draws}
+        kinds={layer.native_drill_function.get(k) for k in used}
+        if (len(kinds)!=1 or not kinds <= {"via","component"} or type(plated) is not bool
+                or any(layer.native_drill_plating.get(k) is not plated for k in used)
+                or layer.drill_depth!="through" or not layer.drill_span):
+            raise ValueError("原生钻孔已拆分但镀性/用途/跨度不完整")
+        purpose=next(iter(kinds))
+        if purpose=="via" and not plated:raise ValueError("NPTH 不能声明 ViaDrill")
+        lines.append(";#@! TF.GenerationSoftware,WaveCAM,WaveCAM,1.5.0")
+    elif layer.file_function[:1]==("mixedplating",):
+        raise ValueError("未验证拆分的混合镀性钻孔不能导出")
+    for dia,n in tools.items():
+        if purpose:
+            role="Plated,PTH" if plated else "NonPlated,NPTH"
+            lines.append(f";#@! TA.AperFunction,{role},{'ViaDrill' if purpose=='via' else 'ComponentDrill'}")
+        lines.append(f"T{n:02d}C{dia:.6f}")
     lines.extend(["%", "G90", "G05"])
     current = None
     for seq in (layer.flashes, layer.draws):
@@ -552,16 +614,26 @@ def _export_basename(layer: Layer, i: int):
     return f"{i:02d}_{_safe_name(layer.name)[:90]}"
 
 
+def _file_sha256(path: Path) -> str:
+    digest=hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda:stream.read(1024*1024),b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def export_panel(result: PanelResult, directory: str | Path) -> list[Path]:
     """Stage every layer before publishing. Never overwrite a previous export."""
-    if result.board.preview_only_reason:
-        raise ValueError(result.board.preview_only_reason)
+    if result.board.preview_only_reason or result.board.production_export_reason:
+        raise ValueError(result.board.preview_only_reason or result.board.production_export_reason)
     if reason := getattr(result.plan, "export_block_reason", ""):
         raise ValueError(reason)
     if result.params.alternate in {"flip_x", "flip_y", "column", "row"} and any(
             x.kind == "内层线路" for x in result.board.layers):
         raise ValueError("内层叠序未确认，不能导出多层板换面拼板；可用同面 180° 旋转")
     layers = result.board.layers
+    if reason := copper_stack_error(layers):
+        raise ValueError(reason)
     array_reference = (result.params.separation == "none"
                        or bool(getattr(result.plan, "array_reference_only", False)))
     if array_reference and any(layer.name in {"panel_outline", "panel_route", "panel_vcut",
@@ -614,17 +686,21 @@ def export_panel(result: PanelResult, directory: str | Path) -> list[Path]:
     if any(path.exists() for path in written + [manifest]):
         raise FileExistsError("输出目录已有同名文件。请新建空文件夹，旧文件未覆盖。")
     with TemporaryDirectory(prefix="ClearCAM_", dir=directory) as stage:
+        checked = []
         for layer, path in zip(layers, written):
             temp = Path(stage)/path.name
             if layer.kind == "钻孔":
                 write_excellon(layer, temp, generated_span=generated_span)
+                checked.append(verify_staged_layer(layer,temp,generated_span=generated_span))
                 continue
             func = _file_function(layer.kind)
             if layer.kind == "内层线路":
                 inner_index += 1
-                func = f"Copper,L{inner_index},Inr"
+                physical = layer.copper_level if layer.copper_level is not None else inner_index
+                func = f"Copper,L{physical},Inr"
             elif layer.kind == "底层线路":
-                func = f"Copper,L{inner+2},Bot"
+                physical = layer.copper_level if layer.copper_level is not None else inner + 2
+                func = f"Copper,L{physical},Bot"
             elif layer.kind == "板框" and layer.name != "panel_outline":
                 func = "Other,UnitOutlineReference"
             elif layer.name == ARRAY_ENVELOPE_NAME:
@@ -632,11 +708,36 @@ def export_panel(result: PanelResult, directory: str | Path) -> list[Path]:
             elif layer.name in {"panel_vcut","panel_route","panel_rails"}:
                 func = "Other,"+layer.name
             write_gerber(layer,temp,func)
+            checked.append(verify_staged_layer(layer,temp,function=func))
+        notes.append(f"自动导出回读：{len(checked)}/{len(layers)} 文件通过图元、坐标、尺寸及声明属性核验；非生产放行。")
+        # Keep per-file checksums for an operator who copies this export to
+        # another CAM workstation. Hash the verified bytes, not source paths.
+        checksums = {path.name: _file_sha256(Path(stage)/path.name)
+                     for path in written}
+        notes.append("导出文件 SHA-256（用于传输后复核）")
+        notes.extend(f"{name}  {digest}" for name,digest in checksums.items())
         (Path(stage)/manifest.name).write_text("\n\n".join(notes)+"\n", encoding="utf-8-sig")
-        for path in written+[manifest]:
-            # Use exclusive creation on
-            # every platform so another concurrently completed job cannot be replaced.
-            import shutil
-            with (Path(stage)/path.name).open("rb") as r, path.open("xb") as w:
-                shutil.copyfileobj(r,w)
+        import shutil
+        import os
+        created = []
+        try:
+            for path in written+[manifest]:
+                # Never overwrite a pre-existing or concurrent file.
+                with (Path(stage)/path.name).open("rb") as r, path.open("xb") as w:
+                    stat = os.fstat(w.fileno())
+                    created.append((path,stat.st_dev,stat.st_ino))
+                    shutil.copyfileobj(r,w)
+                if path.name in checksums and _file_sha256(path)!=checksums[path.name]:
+                    raise OSError(f"{path.name} 发布后校验失败")
+        except (OSError,ValueError):
+            # Only remove our newly created output paths, not existing files
+            # or paths replaced by another process.
+            for path,dev,ino in reversed(created):
+                try:
+                    stat=path.stat()
+                    if (stat.st_dev,stat.st_ino)==(dev,ino):
+                        path.unlink()
+                except FileNotFoundError:
+                    pass
+            raise
     return written

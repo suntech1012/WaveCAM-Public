@@ -66,6 +66,10 @@ class Aperture:
     macro_parameters: tuple[float, ...] = ()
     macro_geometry: tuple[tuple, ...] = ()
     pad_function: str = ""
+    # Radial outer bound only. Never a substitute flash or an export capability.
+    keepout_radius: float | None = None
+    # Certified original millimetre parameter macro records, not placeholders.
+    macro_records: tuple[str, ...] = ()
 
     @property
     def size_y_or_x(self) -> float:
@@ -101,6 +105,10 @@ class Flash:
     center: Point
     aperture: Aperture
     polarity: str = "D"
+    # Optional explicit Gerber object attributes. Never inferred from geometry.
+    component_ref: str = ""
+    pin_number: str = ""
+    net_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,11 +151,20 @@ class Layer:
     drill_span: tuple[int, int] | None = None
     drill_depth: str = ""  # through, blind, buried; empty means legacy unspecified
     drill_plated: bool | None = None
+    # Verified same-job Altium drill report evidence (review-only).
+    reported_drill_plating: dict[int, bool] = field(default_factory=dict, repr=False, compare=False)
+    native_drill_plating: dict[int, bool | None] = field(default_factory=dict, repr=False, compare=False)
+    native_drill_function: dict[int, str] = field(default_factory=dict, repr=False, compare=False)
+    native_drill_dialect: str = ""
+    reported_drill_through: bool = False
     # Native Gerber exposure chronology when clear polarity is present.
     # Each byte consumes the next draw (0), flash (1), or region (2).
     native_paint_order: bytes | bytearray | None = field(default=None, repr=False, compare=False)
 
     file_polarity: str = ""
+    x3_components: list[Component] = field(default_factory=list, repr=False, compare=False)
+    explicit_empty_paste: bool = False
+    explicit_empty_legend: bool = False
 
     def paint_order_required(self) -> bool:
         """Grouping by primitive type is unsafe if opposite polarities cross types."""
@@ -229,6 +246,13 @@ class Component:
     comment: str = ""
     # Verified rectangular body, board top-view coordinates only.
     body: tuple[str, float, float, float] | None = None
+    placement_source: str = ""
+    rotation_known: bool = True
+    footprint: str = ""
+    mount_type: str = ""  # explicit design attribute, not a verified physical part
+    part_number: str = ""  # source design part ID, not necessarily manufacturer part number
+    mirrored: bool | None = None
+    do_not_populate: bool | None = None
 
 
 @dataclass(slots=True)
@@ -238,7 +262,22 @@ class Board:
     components: list[Component] = field(default_factory=list)
     centroid_source: str = ""  # path of the loaded centroid file, if any
     preview_only_reason: str = ""
+    production_export_reason: str = ""  # export-only limitation; not a geometry proof failure
     reported_sim_profile: Layer | None = field(default=None, repr=False, compare=False)
+    archive_source: Path | None = field(default=None, repr=False, compare=False)
+    # Explicitly confirmed, closed production profile local to this Board.
+    # It is review-only, never used to rewrite production Gerber exports.
+    confirmed_dfm_profile: Layer | None = field(default=None, repr=False, compare=False)
+    reported_pad_masters: dict[str, Layer] = field(default_factory=dict, repr=False, compare=False)
+    reported_design_rules: list[dict] = field(default_factory=list, repr=False, compare=False)
+    reported_bom: dict | None = field(default=None, repr=False, compare=False)
+    reported_archive_evidence: list[dict] = field(default_factory=list, repr=False, compare=False)
+    reported_job: dict | None = field(default=None, repr=False, compare=False)
+    reported_odb_pins: dict | None = field(default=None, repr=False, compare=False)
+    reported_odb_features: dict | None = field(default=None, repr=False, compare=False)
+    reported_odb_smd: dict | None = field(default=None, repr=False, compare=False)
+    explicit_empty_paste: dict[str,str] = field(default_factory=dict, repr=False, compare=False)
+    explicit_empty_legend: dict[str,str] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def bounds(self) -> Bounds | None:

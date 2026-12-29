@@ -1,0 +1,217 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none';"><title>WaveCAM · 3D 仿真</title>
+<!-- Reuses SOP Studio interactive_review_template.html. Original SHA-256: a679e47f8a0c874564ed3aac0d07fc26b6db0637ee6f3f0dfc8e4af2d7f263c0 -->
+<style>
+*{box-sizing:border-box}[hidden]{display:none!important}html,body{width:100%;height:100%;margin:0;background:#102634;color:#daebf0;font:13px/1.4 "Microsoft YaHei","Noto Sans CJK SC",system-ui,sans-serif}
+body{display:flex;flex-direction:column;} .bar{background:#edf2f8;color:#1d3150;display:flex;align-items:center;gap:8px;padding:7px 12px;flex-wrap:wrap}
+button{border:1px solid #c2cfe2;border-radius:5px;background:#fff;color:#1d3150;padding:6px 12px;cursor:pointer;font:inherit}button[aria-pressed=true]{background:#3761a6;color:#fff;border-color:#3761a6}
+.title{font-size:15px;font-weight:700;margin-right:12px}.stretch{flex:1}label{display:flex;align-items:center;gap:5px}input{width:100px}button:focus-visible,input:focus-visible{outline:3px solid #719dd7}
+.canvasbox{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative;overflow:hidden}
+canvas{touch-action:none;cursor:grab;display:block;max-width:100%;max-height:100%;aspect-ratio:840/660}
+.canvasmeta{position:absolute;left:10px;right:10px;top:8px;display:flex;justify-content:space-between;pointer-events:none}
+.hud{background:#163342ed;color:#daebf0;padding:4px 8px;border-radius:4px;}
+footer{background:#e3e9f1;color:#304766;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:6px 12px;font-size:12px}
+#boardInfo{font-weight:600}#hint{color:#556c88}.proof{margin-left:auto;color:#805320}
+</style></head><body><div class="bar"><span class="title">三维板卡预览</span><button id="mode3d" aria-pressed="true">3D</button><button id="mode2d">2D</button><button id="top">正面</button><button id="bottom">背面</button><button id="reset" type="button">整板视图</button><button id="normal" type="button">垂直正视</button><span class="stretch"></span><label id="zoomcontrols">缩放 <input type="range" id="zoom" min="65" max="200" value="100" aria-label="3D缩放"></label></div>
+<div class="canvasbox"><canvas width="840" height="660" id="board" aria-label="板卡三维仿真，拖动旋转"></canvas><div class="canvasmeta"><span id="viewlabel" class="hud"></span><span id="boardlabel" class="hud"></span></div></div>
+<footer><span id="boardInfo"></span><span id="hint"></span><span class="proof">名义几何 · 不代表实装或制造批准</span></footer><div id="smtSelected" hidden></div>
+<script>
+"use strict";
+const DATA=/*__PAYLOAD__*/;
+const $=id=>document.getElementById(id),canvas=$("board"),ctx=canvas.getContext("2d"),W=DATA.width,H=DATA.height;
+const byRef=new Map(DATA.draft.steps.map(s=>[s.ref,s]));
+const SMT=(DATA.smt_models||[]).map(m=>{
+ const asset=DATA.smt_assets[m.asset],a=m.angle*Math.PI/180,co=Math.cos(a),si=Math.sin(a),z=DATA.board.thickness/2;
+ return {...m,vertices:asset.vertices.map(([x,y,h])=>{const q=m.side==="bottom"?-y:y;return [m.xy[0]+x*co-q*si,m.xy[1]+x*si+q*co,(m.side==="bottom"?-1:1)*(z+h)]}),faces:asset.faces};
+});
+let smtSelected=null,hitSmt=[],smtRenderAudit=null;
+ // Static board walls and materials are exact per-scene values; cache
+ // camera-independent intermediates without reducing mesh detail.
+ let staticWalls=null;
+ function wallGeometry(){
+   if(staticWalls)return staticWalls;
+   const rows=[];
+   function wall(ring,base){
+     for(let i=1;i<ring.length;i++){
+       const p=ring[i-1],q=ring[i],dx=q[0]-p[0],dy=q[1]-p[1],n=Math.hypot(dx,dy);
+       const shade=.62+.38*Math.abs((dx*.7+dy*.4)/(n||1));
+       rows.push({p,q,x:(p[0]+q[0])/2,y:(p[1]+q[1])/2,color:"rgb("+base.map(v=>Math.round(v*shade)).join(",")+")"});
+     }
+   }
+   for(const poly of DATA.board.profile_polygons)for(const ring of poly)wall(ring,[66,127,104]);
+   for(const hole of DATA.board.holes)wall(hole.ring,hole.plated===true?[186,150,84]:hole.plated===false?[180,164,130]:[126,145,146]);
+   staticWalls=rows;return rows;
+ }
+ const staticDip=new Map();
+ function dipGeometry(currentSide,face){
+   if(staticDip.has(currentSide))return staticDip.get(currentSide);
+   const exposed={},faces=[],sign=currentSide==="top"?1:-1;
+   function nearPolygon(poly){const out=[];for(let i=0;i<poly.length;i++){const p=poly[i],q=poly[(i+1)%poly.length],a=sign*(p[2]-face),b=sign*(q[2]-face);if(a>=-1e-8)out.push(p);if((a>1e-8&&b< -1e-8)||(a< -1e-8&&b>1e-8)){const t=a/(a-b);out.push(p.map((v,j)=>v+t*(q[j]-v)))}}return out}
+   for(const m of DATA.models){
+     const summary=exposed[m.ref]={sourceFaces:m.triangles.length,visibleFaces:0,opposite:m.side!==currentSide};
+     for(const [mat,sourceTri] of m.triangles){
+       const clip=nearPolygon(sourceTri);
+       for(let i=1;i+1<clip.length;i++){
+         const tri=[clip[0],clip[i],clip[i+1]];summary.visibleFaces++;
+         const u=tri[1].map((x,i)=>x-tri[0][i]),v=tri[2].map((x,i)=>x-tri[0][i]),n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]],mag=Math.hypot(...n),f=.70+(mag?.30*Math.abs((.4*n[0]+.25*n[1]+.88*n[2])/mag):0),base=/^rgb_[0-9a-f]{6}$/i.test(mat)?mat.slice(4).match(/.{2}/g).map(x=>parseInt(x,16)):mat==="reference_pins"?[230,193,96]:[77,92,110],rgb=base.map(x=>Math.round(x*f));
+         faces.push({tri,ref:m.ref,color:"rgb("+rgb.join(",")+")"});
+       }
+     }
+   }
+   const result={faces,exposed};staticDip.set(currentSide,result);return result;
+ }
+ const materialColors=new Map();
+ function smtColor(asset,mat){
+   let colors=materialColors.get(asset);if(!colors){colors=new Map();materialColors.set(asset,colors)}
+   if(!colors.has(mat))colors.set(mat,/^rgb_[0-9a-f]{6}$/i.test(mat)?"#"+mat.slice(4):mat==="reference_contacts"?"#d1d3d4":/^(R_|QFN|SOT|D_)/.test(asset)?"#35404d":asset.startsWith("JST")?"#bdbfb6":asset.startsWith("C_")?"#a9a68d":"#b0c6bf");
+   return colors.get(mat);
+ }
+
+const initialYaw=(DATA.reference_cells&&DATA.board.bounds[3]-DATA.board.bounds[1]>1.8*(DATA.board.bounds[2]-DATA.board.bounds[0]))?-65:-26;
+let selected=0,side="top",mode="3d",yaw=initialYaw,elev=side==="top"?60:-60,zoom=1,press=null,hitPoints=[],hitFaces=[],textureAudit=null,holeAudit=null,framePending=false;
+const images={};for(const s of ["top","bottom"]){images[s]=new Image();images[s].onload=()=>draw();images[s].src=DATA.views[s].image}
+const rad=d=>d*Math.PI/180;
+const step=()=>DATA.draft.steps[selected]||{ref:null};
+function textEl(tag,text){const e=document.createElement(tag);e.textContent=text;return e}
+function updateUI(){
+ for(const [id,v] of [["mode2d",mode==="2d"],["mode3d",mode==="3d"],["top",side==="top"],["bottom",side==="bottom"]])$(id).setAttribute("aria-pressed",String(v));
+ $("zoomcontrols").hidden=mode!=="3d"; $("normal").hidden=mode!=="3d"; $("zoom").value=Math.round(zoom*100);
+ $("viewlabel").textContent=(mode==="2d"?"Gerber":"Gerber 板面 + 实体贯穿孔")+(side==="top"?" · 正面":" · 背面");
+ $("hint").textContent=mode==="2d"?"原始正反面仿真":"拖动旋转 · 滚轮缩放 · 正视检查孔槽";
+ const d=DATA.board.bounds;
+ $("boardlabel").textContent=(d[2]-d[0]).toFixed(2)+" × "+(d[3]-d[1]).toFixed(2)+" mm";
+ $("boardInfo").textContent=DATA.board.thickness_label+" · "+DATA.board.through_count+"贯穿孔（圆孔 "+(DATA.board.drill_counts.round||0)+" / 槽孔 "+(DATA.board.drill_counts.slot||0)+"）"+(DATA.models.length+SMT.length?" · "+(DATA.models.length+SMT.length)+"个静态模型参考":" · 裸板");
+}
+function selectRef(ref){smtSelected=null;updateSmtCard();const i=DATA.draft.steps.findIndex(s=>s.ref===ref);if(i<0)return;selected=i;side=step().design_side;elev=(side==="top"?1:-1)*Math.max(18,Math.abs(elev));updateUI();draw()}
+function setSide(s){smtSelected=null;updateSmtCard();side=s;elev=(s==="top"?1:-1)*Math.max(18,Math.abs(elev));updateUI();draw()}
+function updateSmtCard(){
+ const card=$("smtSelected");card.hidden=!smtSelected;
+ card.replaceChildren();
+ if(smtSelected){const m=smtSelected;card.append(textEl("h3",m.ref+" · SMT 通用参考"),textEl("p",m.footprint),textEl("p","CAD+CPL 定位 "+m.xy.map(v=>v.toFixed(3)).join(", ")+" mm · "+m.angle+"°"),textEl("p","两焊盘已核对；不是DIP核对工步，实际MPN、装配状态未知。"))}
+}
+function selectSmt(ref){smtSelected=SMT.find(m=>m.ref===ref)||null;updateSmtCard();draw()}
+function selectIndex(i){if(i>=0&&i<DATA.draft.steps.length)selectRef(DATA.draft.steps[i].ref)}
+function setMode(m){smtSelected=null;updateSmtCard();mode=m;updateUI();draw()}
+function reset(){yaw=initialYaw;elev=side==="top"?60:-60;zoom=1;updateUI();draw()}
+function normalView(){yaw=0;elev=side==="top"?90:-90;zoom=1;updateUI();draw()}
+function scheduleDraw(){if(!framePending){framePending=true;requestAnimationFrame(()=>{framePending=false;draw()})}}
+function path(points){if(!points.length)return;ctx.moveTo(points[0][0],points[0][1]);for(const p of points.slice(1))ctx.lineTo(p[0],p[1]);ctx.closePath()}
+function ring(x,y,r,stroke,dashed){ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.strokeStyle=stroke;ctx.lineWidth=2.5;ctx.setLineDash(dashed?[5,4]:[]);ctx.stroke();ctx.setLineDash([])}
+function label(x,y,a){const sel=a.ref===step().ref;const t=a.ref+" · "+(a.side==="top"?"TOP":"BOT");ctx.font="bold 16px sans-serif";const tw=ctx.measureText(t).width;let tx=x<W/2?Math.max(10,x-tw-28):Math.min(W-tw-24,x+18),ty=Math.max(50,Math.min(H-28,y-12));ctx.strokeStyle=sel?"#f8cc6f":"#abc5cd";ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x<W/2?tx+tw+12:tx,ty);ctx.stroke();ctx.fillStyle="#102634ec";ctx.fillRect(tx-5,ty-17,tw+12,25);ctx.fillStyle=sel?"#ffe098":"#c7dbe0";ctx.fillText(t,tx,ty+1)}
+function draw2D(){
+  const v=DATA.views[side],im=images[side];ctx.fillStyle="#102634";ctx.fillRect(0,0,W,H);
+  if(im.complete&&im.naturalWidth)ctx.drawImage(im,0,0,W,H);
+  const t=v.transform,project=(x,y)=>[t[0]+t[2]*x+t[4]*y,t[1]+t[3]*x+t[5]*y];
+  const k=Math.hypot(t[2],t[3]);
+  for(const a of [...DATA.anchors].sort((a,b)=>(a.ref===step().ref)-(b.ref===step().ref))){
+    const sel=a.ref===step().ref, hidden=a.side!==side,c=sel?"#ffbc42":hidden?"#b0c2c7":"#63bfd0";
+    for(const [n,xy,d] of a.pins){const p=project(...xy);ring(...p,Math.max(4,d*k/2)+2,c,hidden);hitPoints.push({p,ref:a.ref});if(n==="1")ring(...p,Math.max(10,d*k/2+5),c,hidden)}
+    label(...project(...a.xy),a)
+  }
+}
+// A single immutable camera cache: selection overlays never change mesh,
+ // texture, hole projection, depth ordering or hit-test geometry.
+ const baseCanvas=document.createElement('canvas');baseCanvas.width=W;baseCanvas.height=H;
+ const baseCtx=baseCanvas.getContext('2d');let viewCache=null;
+ window.viewCacheAudit={hits:0,misses:0,lastMs:0,lastHit:false};
+ function draw3D(){
+  const started=performance.now(),imReady=images[side].complete&&images[side].naturalWidth>0,key=JSON.stringify([side,yaw,elev,zoom,imReady]);
+  if(viewCache&&viewCache.key===key){
+    ctx.drawImage(baseCanvas,0,0);({hitFaces,hitSmt,textureAudit,holeAudit,smtRenderAudit}=viewCache);
+    window.fullLeadRenderAudit=viewCache.fullLeadRenderAudit;
+    drawSelection(viewCache.screen,viewCache.face,viewCache.th);
+    window.viewCacheAudit.hits++;window.viewCacheAudit.lastHit=true;window.viewCacheAudit.lastMs=performance.now()-started;return;
+  }
+  window.viewCacheAudit.misses++;window.viewCacheAudit.lastHit=false;
+  ctx.fillStyle="#102634";ctx.fillRect(0,0,W,H);
+  const [l,b,r,t]=DATA.board.bounds,th=DATA.board.thickness/2;
+  // Constant camera matrix for this frame (no repeated trigonometry per vertex).
+  const cx=(l+r)/2,cy=(b+t)/2,ca=Math.cos(rad(yaw)),sa=Math.sin(rad(yaw)),ce=Math.cos(rad(elev)),se=Math.sin(rad(elev));
+  const pr=(x,y,z=0)=>{x-=cx;y-=cy;const u=ca*x-sa*y,v=sa*x+ca*y;return [u,se*v+ce*z,ce*v-se*z]};
+  const bounds=[];for(const x of [l,r])for(const y of [b,t])for(const z of [-th,th])bounds.push(pr(x,y,z));
+  for(const m of DATA.models)for(const [,tri] of m.triangles)for(const p of tri)if((side==="top"?1:-1)*p[2]>=th)bounds.push(pr(...p));
+  for(const m of SMT)if(m.side===side)for(const p of m.vertices)bounds.push(pr(...p));
+  const ext=bounds.reduce((a,p)=>[Math.min(a[0],p[0]),Math.max(a[1],p[0]),Math.min(a[2],p[1]),Math.max(a[3],p[1])],[Infinity,-Infinity,Infinity,-Infinity]);
+  const range=axis=>ext[axis*2+1]-ext[axis*2];
+  const k=Math.min((W-82)/Math.max(1,range(0)),(H-112)/Math.max(1,range(1)))*zoom;
+  const middleY=(ext[2]+ext[3])/2;const onScreen=p=>[W/2+k*p[0],H/2-k*(p[1]-middleY)];const screen=(x,y,z=0)=>onScreen(pr(x,y,z));
+  const face=side==="top"?th:-th,rear=-face;
+  function plate(z,fill){ctx.beginPath();for(const poly of DATA.board.polygons)for(const ring of poly)path(ring.map(p=>screen(...p,z)));ctx.fillStyle=fill;ctx.fill("evenodd")}
+  plate(rear,"#214a42");const sides=[];
+  for(const w of wallGeometry())sides.push({depth:pr(w.x,w.y,0)[2],points:[screen(...w.p,rear),screen(...w.q,rear),screen(...w.q,face),screen(...w.p,face)],color:w.color});
+  sides.sort((a,b)=>b.depth-a.depth);for(const q of sides){ctx.beginPath();path(q.points);ctx.fillStyle=q.color;ctx.fill()}
+  holeAudit={through:DATA.board.through_count,wallFaces:sides.length,faceZ:face,rearZ:rear,side,projected:DATA.board.holes.map(h=>({kind:h.kind,plated:h.plated,diameter:h.diameter_mm,p:screen((h.start_mm[0]+h.end_mm[0])/2,(h.start_mm[1]+h.end_mm[1])/2,face),other:screen((h.start_mm[0]+h.end_mm[0])/2,(h.start_mm[1]+h.end_mm[1])/2,rear)}))};
+  plate(face,"#276b55");
+  // Exact affine composition, not a guessed stretched image:
+  // WaveCAM canvas pixel -> source world millimeters -> camera-projected 3D board surface.
+  const imageView=DATA.views[side],im=images[side];
+  if(im.complete&&im.naturalWidth){
+    const [ox,oy,ax,ay,bx,by]=imageView.transform,det=ax*by-ay*bx;
+    if(Math.abs(det)<1e-8)throw Error("Gerber texture transform singular");
+    function pixelToWorld(u,v){return [((u-ox)*by-(v-oy)*bx)/det, (-(u-ox)*ay+(v-oy)*ax)/det]}
+    const p0=screen(...pixelToWorld(0,0),face),pX=screen(...pixelToWorld(W,0),face),pY=screen(...pixelToWorld(0,H),face);
+    const mm=[(pX[0]-p0[0])/W,(pX[1]-p0[1])/W,(pY[0]-p0[0])/H,(pY[1]-p0[1])/H,p0[0],p0[1]];
+    // Validate the actual render-space transform for every source anchor, not just its corners.
+    let worst=0,n=0;
+    for(const xy of DATA.board.holes.map(h=>h.start_mm)){
+      const x=xy[0],y=xy[1],u=ox+ax*x+bx*y,v=oy+ay*x+by*y,q=screen(x,y,face);
+      worst=Math.max(worst,Math.hypot(mm[0]*u+mm[2]*v+mm[4]-q[0],mm[1]*u+mm[3]*v+mm[5]-q[1]));n++;
+    }
+    if(worst>1e-6)throw Error("Gerber texture registration drift");
+    ctx.save();ctx.beginPath();
+    for(const poly of DATA.board.polygons)for(const ring of poly)path(ring.map(p=>screen(...p,face)));
+    ctx.clip("evenodd");
+    ctx.transform(...mm);ctx.drawImage(im,0,0,W,H);ctx.restore();
+    textureAudit={side,points:n,maxErrorPx:worst,sourceSha256:imageView.sha256,matrix:mm};
+    // Preserve physical perimeter clarity after applying the clipped layer simulation.
+    ctx.beginPath();for(const poly of DATA.board.profile_polygons)for(const ring of poly)path(ring.map(p=>screen(...p,face)));
+    ctx.strokeStyle="#92bda5";ctx.lineWidth=1.3;ctx.stroke();
+  }
+  const tris=[];
+  const dip=dipGeometry(side,face);window.fullLeadRenderAudit=dip.exposed;
+  for(const q of dip.faces){
+    const projected=q.tri.map(p=>pr(...p)),points=projected.map(onScreen);
+    const [a,b,c]=points,area=Math.abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]));
+    if(area<.09)continue;
+    tris.push({depth:projected.reduce((sum,p)=>sum+p[2],0)/3,points,ref:q.ref,color:q.color});
+  }
+  let visibleSmt=0,smtDrawn=0;
+  for(const m of SMT){
+    if(m.side!==side)continue;visibleSmt++;
+    const projected=m.vertices.map(v=>pr(...v)),p=projected.map(onScreen),d=projected.map(v=>v[2]);
+    const center=screen(m.xy[0],m.xy[1],face);hitSmt.push({ref:m.ref,p:center});
+    for(const [mat,ids] of m.faces){
+      const points=ids.map(i=>p[i]),[a,b,c]=points,area=Math.abs((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]));
+      if(area<.09)continue; // tessellation below a fraction of a display pixel, never changes source geometry.
+      const col=smtColor(m.asset,mat);
+      tris.push({depth:ids.reduce((sum,i)=>sum+d[i],0)/3,points,ref:m.ref,color:col,kind:"SMT"});
+      smtDrawn++;
+    }
+  }
+  tris.sort((a,b)=>b.depth-a.depth);for(const q of tris){ctx.beginPath();path(q.points);ctx.fillStyle=q.color;ctx.fill();ctx.strokeStyle=q.color;ctx.lineWidth=q.kind==="SMT"?.25:.45;ctx.stroke();hitFaces.push(q)}
+  smtRenderAudit={visible:visibleSmt,renderedFaces:smtDrawn,total:SMT.length};
+  // The image is opaque; copying it with normal source-over is pixel identical.
+  baseCtx.clearRect(0,0,W,H);baseCtx.drawImage(canvas,0,0);
+  viewCache={key,screen,face,th,hitFaces,hitSmt,textureAudit,holeAudit,smtRenderAudit,fullLeadRenderAudit:window.fullLeadRenderAudit};
+  drawSelection(screen,face,th);window.viewCacheAudit.lastMs=performance.now()-started;
+ }
+ function drawSelection(screen,face,th){
+  if(smtSelected&&smtSelected.side===side&&byRef.size){const p=screen(smtSelected.xy[0],smtSelected.xy[1],face);ring(...p,11,"#ffd580",false);label(...p,smtSelected)}
+
+  for(const a of [...DATA.anchors].sort((a,b)=>(a.ref===step().ref)-(b.ref===step().ref))){
+    const sel=a.ref===step().ref,visible=a.side===side,az=a.side==="top"?th:-th,c=sel?"#ffbf4d":visible?"#83cfca":"#b0c6d2",model=DATA.models.some(m=>m.ref===a.ref);
+    for(const [num,xy,d] of a.pins){const p=screen(...xy,az);hitPoints.push({p,ref:a.ref});if(visible&&model&&num!=="1")continue;const ringpts=Array.from({length:25},(_,i)=>screen(xy[0]+d/2*Math.cos(i*Math.PI/12),xy[1]+d/2*Math.sin(i*Math.PI/12),az));ctx.beginPath();path(ringpts);ctx.strokeStyle=c;ctx.lineWidth=sel?2.5:1.5;ctx.setLineDash(visible?[]:[4,4]);ctx.stroke();ctx.setLineDash([]);if(num==="1")ring(...p,9,c,!visible)}
+    label(...screen(...a.xy,az),a)
+  }
+  // Thickness and model count live in the compact status bar.
+}
+function draw(){hitPoints=[];hitFaces=[];hitSmt=[];smtRenderAudit=null;textureAudit=null;holeAudit=null;if(mode==="2d")draw2D();else draw3D()}
+function point(e){const rect=canvas.getBoundingClientRect();return [(e.clientX-rect.left)*W/rect.width,(e.clientY-rect.top)*H/rect.height]}
+function inside(p,tri){const c=(a,b)=>(b[0]-a[0])*(p[1]-a[1])-(b[1]-a[1])*(p[0]-a[0]);const cs=[c(tri[0],tri[1]),c(tri[1],tri[2]),c(tri[2],tri[0])];return cs.every(x=>x>=0)||cs.every(x=>x<=0)}
+function pick(p){let best=null,dist=27;for(const q of hitPoints){const d=Math.hypot(q.p[0]-p[0],q.p[1]-p[1]);if(d<dist){dist=d;best=q.ref}}if(best&&dist<13)return best;let smt=null,smtd=11;for(const q of hitSmt){const d=Math.hypot(q.p[0]-p[0],q.p[1]-p[1]);if(d<smtd){smtd=d;smt=q.ref}}if(smt)return smt;if(best)return best;for(let i=hitFaces.length-1;i>=0;i--){const q=hitFaces[i];if(inside(p,q.points))return q.ref};return null}
+canvas.addEventListener("pointerdown",e=>{press={last:point(e),origin:point(e),drag:false};canvas.setPointerCapture(e.pointerId)});
+canvas.addEventListener("pointermove",e=>{if(!press||mode!=="3d")return;const p=point(e),dx=p[0]-press.last[0],dy=p[1]-press.last[1];if(Math.hypot(p[0]-press.origin[0],p[1]-press.origin[1])>5)press.drag=true;if(press.drag){yaw+=dx*.55;elev=Math.sign(elev)*Math.max(12,Math.min(90,Math.abs(elev)+dy*.35));scheduleDraw()}press.last=p});
+canvas.addEventListener("pointerup",e=>{if(press&&!press.drag){const ref=pick(point(e));if(ref){if(byRef.has(ref))selectRef(ref);else selectSmt(ref)}}press=null});canvas.addEventListener("pointercancel",()=>press=null);
+canvas.addEventListener("wheel",e=>{if(mode==="3d"){e.preventDefault();zoom=Math.min(2,Math.max(.65,zoom*(e.deltaY<0?1.12:1/1.12)));$("zoom").value=Math.round(zoom*100);scheduleDraw()}},{passive:false});
+$("mode2d").onclick=()=>setMode("2d");$("mode3d").onclick=()=>setMode("3d");$("top").onclick=()=>setSide("top");$("bottom").onclick=()=>setSide("bottom");$("reset").onclick=reset;$("normal").onclick=normalView;$("zoom").oninput=e=>{zoom=+e.target.value/100;scheduleDraw()};
+updateUI();draw();new ResizeObserver(()=>{const box=canvas.parentElement.getBoundingClientRect();const k=Math.min(box.width/W,box.height/H);canvas.style.width=(k*W)+"px";canvas.style.height=(k*H)+"px"}).observe(canvas.parentElement);
+</script></body></html>

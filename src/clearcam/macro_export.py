@@ -41,3 +41,73 @@ def polygon_record(ap):
             sign = turn
     xy = ",".join(f(a) for p in points for a in p)
     return f"4,1,{len(vertices)},{xy},{f(angle%360)}"
+
+
+@lru_cache(maxsize=2048)
+def simple_outline_record(ap):
+    """A single simple positive outline, including concave freeform pads.
+
+    Gerber primitive 4 describes a closed linear polygon. Preserve ALL source
+    vertices, including collinear ones; validate both original and serialized
+    polygons. Kept separate from polygon_record's strictly convex DFM proof.
+    """
+    if (ap.shape.upper()!="MACRO" or ap.hole or ap.rotation!=0 or ap.macro_parameters
+            or len(ap.macro_geometry)!=1): return None
+    try:
+        kind,points,angle=ap.macro_geometry[0]
+        if kind!="P" or angle!=0 or not 4<=len(points)<=65 or points[0]!=points[-1]:return None
+        if any(len(p)!=2 or any(type(v) not in (float,int) or not isfinite(v) or abs(v)>=10000 for v in p) for p in points):return None
+        def fmt(v):
+            return format(v if abs(v)>=0.5e-9 else 0.0,".9f").rstrip("0").rstrip(".")
+        vertices=[tuple(float(fmt(v)) for v in p) for p in points]
+        if len(set(points[:-1]))!=len(points)-1 or len(set(vertices[:-1]))!=len(vertices)-1:return None
+        from shapely import Polygon
+        source=Polygon(points);written=Polygon(vertices)
+        if not source.is_valid or not written.is_valid or min(source.area,written.area)<=0:return None
+        # Round only at writer precision; no snapping, repairing or discarding
+        # vertices. The source and exported path have identical topology.
+        return f"4,1,{len(points)-1},{','.join(fmt(v) for p in points for v in p)},0"
+    except (TypeError,ValueError,IndexError,ArithmeticError):
+        return None
+
+
+@lru_cache(maxsize=2048)
+def macro_record(ap):
+    """Serialize fully evaluated positive composite geometry, not source code.
+    Restrict composite rotations to zero and conserve every validated primitive.
+    No approximation of unknown/clear primitives, malformed numerical data,
+    or unspecified macro parameters.
+    """
+    one = polygon_record(ap) or simple_outline_record(ap)
+    if one is not None:
+        return one
+    if (ap.shape.upper() != "MACRO" or ap.hole or ap.rotation != 0
+            or ap.macro_parameters or not 2 <= len(ap.macro_geometry) <= 24):
+        return None
+    from dataclasses import replace
+    records=[]
+    def fmt(v):
+        if type(v) not in (int,float) or not isfinite(v) or abs(v)>=10000:
+            raise ValueError("macro numeric range")
+        return format(v if abs(v)>=0.5e-9 else 0.0,".9f").rstrip("0").rstrip(".")
+    try:
+        for atom in ap.macro_geometry:
+            if atom[-1] != 0:return None
+            if atom[0]=="P":
+                rec=polygon_record(replace(ap,macro_geometry=(atom,)))
+                if rec is None:return None
+            elif atom[0]=="C" and len(atom)==5:
+                _,d,x,y,r=atom
+                d,x,y=map(fmt,(d,x,y))
+                if float(d)<=0:return None
+                rec=f"1,1,{d},{x},{y},0"
+            elif atom[0]=="R" and len(atom)==6:
+                _,w,h,x,y,r=atom
+                w,h,x,y=map(fmt,(w,h,x,y))
+                if min(float(w),float(h))<=0:return None
+                rec=f"21,1,{w},{h},{x},{y},0"
+            else:return None
+            records.append(rec)
+        return "*".join(records)
+    except (ValueError,TypeError,IndexError,ArithmeticError):
+        return None

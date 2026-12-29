@@ -39,7 +39,12 @@ class Job:
         if self.total > MAX_BYTES:
             raise ValueError("ODB++ 数据量超限")
         if not directory:
-            if parts[-1] in {"matrix", "features", "profile", "stephdr", "info"}:
+            assembly_file = (len(parts)>=4 and parts[-3]=="layers"
+                             and parts[-2] in {"comp_+_top","comp_+_bot"}
+                             and parts[-1]=="components")
+            eda_file = len(parts)>=3 and parts[-2:]==["eda","data"]
+            bom_file = len(parts)>=4 and parts[-3]=="boms" and parts[-1]=="bom"
+            if parts[-1] in {"matrix", "features", "profile", "stephdr", "info"} or assembly_file or eda_file or bom_file:
                 with opener() as stream:
                     data = stream.read(size + 1)
                 if len(data) != size:

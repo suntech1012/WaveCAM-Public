@@ -3,14 +3,14 @@ import json
 import math
 from dataclasses import dataclass
 from .clearance import _axis, clearance, hole_feature
-from .model import Board, Draw
+from .model import Board, Draw, Point
 from .measure import MeasuredHole
 from pathlib import Path
 
 from .dfm_pcba import PCBA, assembly_rows
 from .annular import COPPER_KINDS, measure_annular_ring
 from .measure import board_holes
-from .dfm_nominal import nominal_drill, nominal_contours, nominal_edge_rows, copper_edge_measurement
+from .dfm_nominal import serious_warnings, nominal_drill, nominal_contours, nominal_public_contours, nominal_edge_rows, copper_edge_measurement
 
 PATH = Path(__file__).with_suffix(".json")
 NAMES = dict(hole_edge="板外孔", hole_gap="孔间净距", ring="孔环", copper_edge="铜到板框")
@@ -77,11 +77,12 @@ def load_rules(path=PATH):
 
 
 def rectangle(board):
-    layers = [l for l in board.layers if l.kind == "板框"]
+    layers = ([board.confirmed_dfm_profile] if board.confirmed_dfm_profile is not None else
+              [l for l in board.layers if l.kind == "板框"])
     if len(layers) != 1:
         return
     l = layers[0]
-    if (l.file_function[:1] != ("profile",) or l.negative or l.warnings or
+    if ((l.file_function[:1] != ("profile",) and l is not board.confirmed_dfm_profile) or l.negative or serious_warnings(l) or
             l.regions or l.flashes or len(l.draws) != 4):
         return
     edges = set()
@@ -105,7 +106,7 @@ def circles(layer):
         layer.verified_paint_order()
     except ValueError:
         return False
-    return (not (layer.negative or layer.warnings or layer.regions or layer.draws)
+    return (not (layer.negative or serious_warnings(layer) or layer.regions or layer.draws)
             and layer.flashes and all(
                 f.polarity == "D" and (a := f.aperture).shape == "C"
                 and not (a.hole or a.macro_geometry or a.macro_name or a.macro_parameters)
@@ -124,6 +125,13 @@ class Bore:
 
 class Review(ValueError):
     pass
+
+
+class HoleContact(Review):
+    def __init__(self,a,b):
+        self.a,self.b=a,b
+        super().__init__(f"孔重合或接触，{a.layer} ({a.hole.x:.6f}, {a.hole.y:.6f}) / "
+                         f"{b.layer} ({b.hole.x:.6f}, {b.hole.y:.6f})")
 
 
 def nearby(holes, margin):
@@ -148,8 +156,10 @@ def nearby(holes, margin):
             if exact > 50000:
                 raise Review("扫描截断，超过 50000 次精算")
             gap = clearance(a.feature, b.feature)["distance"]
-            if not math.isfinite(gap) or gap <= 1e-9:
-                raise Review(f"孔重合、接触或距离不明，{a.layer} / {b.layer}")
+            if not math.isfinite(gap):
+                raise Review(f"孔距离不明，{a.layer} / {b.layer}")
+            if gap <= 1e-9:
+                raise HoleContact(a,b)
             yield a, b, gap
 
 
@@ -165,7 +175,7 @@ def collect(drills):
             spans.add((start, end))
             if start != 1 or end <= start or len(spans)>1:
                 raise Review(f"{name} 通孔跨层不明确")
-        if layer.drill_depth != "through" or layer.negative or layer.warnings or layer.regions:
+        if layer.drill_depth != "through" or layer.negative or serious_warnings(layer) or layer.regions:
             raise Review(f"{name} 需要明确通孔、无警告正片及无区域")
         for obj in (*layer.flashes, *layer.draws):
             a = obj.aperture
@@ -235,7 +245,7 @@ def breakout(hole, layer, holes):
     return 2 * math.degrees(math.acos(cosine))
 
 
-def analyze(board, data, *, grade=2, ordinary=False, bom=None):
+def analyze(board, data, *, grade=2, ordinary=False, bom=None, approved_hole_gap=None, approved_mask_bridge=None, approved_copper_gap=None, native_profile_inventory=None, native_profile_facts=None, native_profile_evidence=None):
     public = data["source"] == "IPC 刚性板预审"
     title = (f'Class {grade}' if grade in (1, 2, 3) else '未选等级') if public else '本地采购规则'
     screen = public and grade in (2, 3) and ordinary is True
@@ -246,9 +256,10 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
     copper_count = sum(len(l.flashes)+len(l.draws)+len(l.regions) for l in copper)
     box = rectangle(board)
     drill = drills[0] if len(drills)==1 else None
-    holes = error = None
+    holes = error = hole_contact = None
     nominal_holes = None
     contour = None
+    contour_note = ""
     contour_checked = False
 
     def emit(status, note, layer="", point=None, value=None):
@@ -293,7 +304,43 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
             continue
         if not rule["enabled"]:
             continue
+        if key == "hole_gap" and public and approved_hole_gap is not None:
+            from .dfm_hole_limit import approved_hole_gap_rows
+            rows.extend(approved_hole_gap_rows(board,approved_hole_gap,title))
+            continue
+        if key == "copper_gap" and public:
+            try:
+                from .dfm_copper_gap_limit import rows as copper_gap_rows
+                copper_gap=copper_gap_rows(board,title,approved_copper_gap)
+            except ImportError:
+                limit = None
+                emit("待复核", "专项几何组件不可用，需 Shapely 2.x；不作合格判定")
+                continue
+            if copper_gap is not None:
+                rows.extend(copper_gap)
+                continue
+        if key == "mask_bridge" and public:
+            try:
+                from .dfm_mask_bridge import rows as bridge_rows
+                bridge=bridge_rows(board,title,approved_mask_bridge)
+            except ImportError:
+                limit = None
+                emit("待复核", "专项几何组件不可用，需 Shapely 2.x；不作合格判定")
+                continue
+            if bridge is not None:
+                rows.extend(bridge)
+                continue
         limit = None if public else rule["min_mm"]
+        if (public and key=="hole_edge" and rule["min_mm"] is None
+                and rule["clause"]=="矩形几何（非 IPC 数值）" and native_profile_inventory):
+            from .dfm_cad_profile import hole_boundary_result
+            proven=hole_boundary_result(board,native_profile_inventory,native_profile_facts,native_profile_evidence)
+            if proven is not None:
+                limit=0.0  # only an exact nominal outline containment boundary
+                if not proven.get("rectangular", True):
+                    rule=dict(rule,clause="真实闭合轮廓几何（非 IPC 数值）")
+                emit(proven["status"],proven["note"],proven["layer"],proven["point"],proven["gap"])
+                continue
         if key == "ring" and public:
             if grade == 2:
                 rule = dict(rule, clause=CLASS2)
@@ -327,7 +374,8 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
                 continue
             try:
                 if key == "layer_ring":
-                    _layer_rings(copper, drills, geometry, emit, check)
+                    from .dfm_drill_report import review_drill_geometry,review_copper
+                    _layer_rings(review_copper(board), review_drill_geometry(board), geometry, emit, check)
                 else:
                     mask = key == "mask_bridge"
                     targets = [l for l in layers if l.kind in ("顶层阻焊", "底层阻焊")] if mask else copper
@@ -344,10 +392,20 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
         if key != "copper_edge":
             if holes is None and error is None:
                 try:
-                    holes = collect(drills)
+                    from .dfm_drill_report import review_drills
+                    holes = collect(review_drills(board))
+                except HoleContact as exc:
+                    hole_contact=exc
+                    error=str(exc)
                 except (ValueError, ArithmeticError, TypeError) as exc:
                     error = str(exc) or "钻孔几何无效"
             if error:
+                if key=="hole_gap" and hole_contact is not None:
+                    a,b=hole_contact.a,hole_contact.b
+                    gap=clearance(a.feature,b.feature)["distance"]
+                    emit("待复核",error+"；已定位几何接触/近接触，需区分重复钻孔数据、设计开槽或真实异常。",
+                         a.layer,a.hole,gap)
+                    continue
                 if public and not configured and key in ("hole_gap","hole_edge"):
                     if nominal_holes is None:
                         safe = nominal_drill(drills)
@@ -366,13 +424,13 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
                             pass
                     if nominal_holes and key == "hole_edge":
                         if not contour_checked:
-                            contour = nominal_contours(board)
+                            contour, contour_note = nominal_public_contours(board)
                             contour_checked = True
                         measured = nominal_edge_rows(contour,nominal_holes,(),"hole") if contour else None
                         if measured:
                             value,layer,point,count,closure = measured
-                            caveat = f"轮廓有 {closure[0]} 处虚拟微缝闭合，最大 {closure[1]:.3f} mm；仅参考。" if closure[0] else ""
-                            emit("未配置",f"{count} 个孔的最小轮廓净距（名义值，含圆弧/内轮廓；不判定通孔或合格）。"+caveat,layer,point,value)
+                            caveat = f"轮廓有 {closure[0]} 处虚拟微缝闭合，最大 {closure[1]:.6f} mm；仅参考。" if closure[0] else ""
+                            emit("未配置",f"{count} 个孔的最小轮廓净距（名义值，含圆弧/内轮廓；不判定通孔或合格）。"+caveat+contour_note,layer,point,value)
                             continue
                 emit("待复核", error)
                 continue
@@ -411,13 +469,16 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
                 copper_count > 1500 or not all(map(circles, copper)))
             if public and not configured and (not box or complex_copper):
                 if not contour_checked:
-                    contour = nominal_contours(board)
+                    contour, contour_note = nominal_public_contours(board)
                     contour_checked = True
                 if key == "copper_edge":
                     if not contour:
                         emit("待复核", "缺少可验证的闭合板框")
                         continue
                     measured, coverage = copper_edge_measurement(contour, copper, indexes)
+                    if not measured and "含孔、参数宏或无效光圈" in coverage:
+                        # Exact certified grammar only, isolated from strict indexes.
+                        measured, coverage = copper_edge_measurement(contour, copper, nominal_certified_macros=True)
                     if not measured:
                         emit("待复核", coverage)
                         continue
@@ -427,8 +488,8 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
                         coverage = f"已测 {measured[3]} 个孔。"
                 if measured:
                     value,layer,point,count,closure = measured
-                    caveat = f"轮廓有 {closure[0]} 处虚拟微缝闭合，最大 {closure[1]:.3f} mm；仅参考。" if closure[0] else ""
-                    emit("未配置",coverage+"基于闭合轮廓的名义净距，含圆弧/内轮廓；不作合格判定。"+caveat,layer,point,value)
+                    caveat = f"轮廓有 {closure[0]} 处虚拟微缝闭合，最大 {closure[1]:.6f} mm；仅参考。" if closure[0] else ""
+                    emit("未配置",coverage+"基于闭合轮廓的名义净距，含圆弧/内轮廓；不作合格判定。"+caveat+contour_note,layer,point,value)
                     continue
             if not box:
                 emit("待复核", "需要唯一闭合矩形 Profile 板框")
@@ -493,6 +554,9 @@ def analyze(board, data, *, grade=2, ordinary=False, bom=None):
                     check(result.distance, layer.name, flash.center, result.message)
     if not board.preview_only_reason and (public or "post" in data or PCBA.keys() & rules.keys()):
         rows.extend(assembly_rows(board, data, public, bom, indexes, title))
+    if any(l.file_function[:1]==("component",) for l in board.layers):
+        from .dfm_x3_pins import evidence_rows
+        rows.extend(evidence_rows(board,indexes))
     return rows
 
 
@@ -544,12 +608,25 @@ def _layer_rings(copper, drills, geometry, emit, check):
             or levels[last].kind != "底层线路"
             or any(l.kind != "内层线路" for n,l in levels.items() if n not in (1,last))):
         raise Review("铜叠层不完整或层号与面别冲突")
+    from .dfm_drill_report import straight_slots,verified_native_slots,native_mixed_through
+    # All drilled shapes must remain in the contact/overlap check, even if
+    # a particular unsupported slot cannot be measured for copper reserve.
+    try:
+        collect(drills)
+        complete_holes=True
+    except (ValueError,ArithmeticError,TypeError):
+        complete_holes=False
+    advisory_cache={}
     for drill in drills:
         if drill.drill_plated is False:
             emit("不适用", "非镀孔", drill.name)
             continue
         span = drill.drill_span
-        if (drill.drill_plated is not True or not circles(drill) or not span
+        round_ok=circles(drill)
+        slot_ok=(complete_holes and straight_slots(drill) and
+                 (verified_native_slots(drill,last) or
+                  bool(drill.reported_drill_plating and drill.reported_drill_through)))
+        if (drill.drill_plated is not True or not (round_ok or slot_ok) or not span
                 or len(span) != 2 or any(type(v) is not int for v in span)
                 or not 1 <= span[0] < span[1] <= last):
             emit("待复核", "需明确镀孔、层跨度和正片圆钻", drill.name)
@@ -557,25 +634,50 @@ def _layer_rings(copper, drills, geometry, emit, check):
         start, end = span
         depth, role = (("through","pth") if span == (1,last) else
                        ("blind","blind") if start == 1 or end == last else ("buried","buried"))
-        if (drill.drill_depth != depth or (drill.file_function and
+        native_mixed=(depth=="through" and native_mixed_through(drill,start,end))
+        if (drill.drill_depth != depth or (drill.file_function and not native_mixed and
                 drill.file_function[:4] != ("plated", str(start), str(end), role))):
             emit("待复核", "孔深、镀性或跨度冲突", drill.name)
             continue
-        if len(drill.flashes)*(end-start+1) > 100000:
+        if (len(drill.flashes)+len(drill.draws))*(end-start+1) > 100000:
             emit("待复核", "分层孔环超过测量预算", drill.name)
             continue
         for n in range(start, end+1):
             layer = levels[n]
             label = f"{layer.name} / L{n} / {drill.name}"
+            advisory=False
             try:
                 comp = geometry(layer)
             except ValueError as exc:
-                emit("待复核", str(exc), label)
-                continue
+                from .copper import build_copper,Components
+                token=id(layer)
+                if token not in advisory_cache:
+                    candidate=build_copper(layer,advisory_retraces=True)
+                    advisory_cache[token]=None
+                    if not candidate.error and candidate.advisory_retraces:
+                        try:advisory_cache[token]=Components(candidate)
+                        except ValueError:pass
+                comp=advisory_cache[token]
+                if comp is None:
+                    emit("待复核", str(exc), label)
+                    continue
+                advisory=True
             for flash in drill.flashes:
                 gap, reason = comp.ring(flash)
                 note = "分层圆孔最小名义余量，非 IPC 等级判定。"
-                if reason:
+                if advisory:
+                    emit("待复核",note+"非法回桥精确消去候选（非有效生产铜面）；"+reason,label,flash.center,gap)
+                elif reason:
                     emit("待复核", note+reason, label, flash.center, gap)
                 else:
                     check(gap, label, flash.center, note)
+            for slot in drill.draws:
+                gap,reason=comp.slot_ring(slot)
+                center=Point((slot.start.x+slot.end.x)/2,(slot.start.y+slot.end.y)/2)
+                note="分层独立圆刀直槽最小名义余量，非圆孔 IPC 等级判定。"
+                if advisory:
+                    emit("待复核",note+"非法回桥精确消去候选（非有效生产铜面）；"+reason,label,center,gap)
+                elif reason:
+                    emit("待复核",note+reason,label,center,gap)
+                else:
+                    check(gap,label,center,note)

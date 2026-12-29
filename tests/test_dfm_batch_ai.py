@@ -66,7 +66,7 @@ def llm():
         thread.join(2)
 
 
-def test_start_reviews_all_137_with_one_approval(tmp_path, monkeypatch, llm):
+def test_start_reviews_all_138_with_one_approval(tmp_path, monkeypatch, llm):
     app = QApplication.instance() or QApplication([])
     base, received = llm
     p = Profile("fixture", base, "openai", "test", "fake-offline-key")
@@ -80,7 +80,7 @@ def test_start_reviews_all_137_with_one_approval(tmp_path, monkeypatch, llm):
     profile = catalog()
     profile["source"] = "DO_NOT_SEND_SOURCE"
     profile["rules"] = [dict(id=f"private_rule_{i}", page=1, title=f"Synthetic {i}",
-                             scope="synthetic test", evidence="engineering note", check="") for i in range(1,138)]
+                             scope="synthetic test", evidence="engineering note", check="") for i in range(1,139)]
     rule_path = tmp_path/"profile.json"
     rule_path.write_text(json.dumps(profile), encoding="utf-8")
     monkeypatch.setattr(dfm_ui,"default_catalog",lambda:rule_path)
@@ -106,15 +106,15 @@ def test_start_reviews_all_137_with_one_approval(tmp_path, monkeypatch, llm):
             QTest.qWait(8)
         assert not batch.running, (batch.done, len(received))
         assert len(approvals)==1 and len(received)==14
-        assert [x["row"] for req in received for x in req["items"]]==list(range(1,138))
-        assert len(pane.advice)==137 and pane.table.rowCount()==137
-        assert "137 / 137" in next(lbl.text() for lbl in d.findChildren(QLabel) if lbl.text().startswith("AI："))
+        assert [x["row"] for req in received for x in req["items"]]==list(range(1,139))
+        assert len(pane.advice)==138 and pane.table.rowCount()==138
+        assert "138 / 138" in next(lbl.text() for lbl in d.findChildren(QLabel) if lbl.text().startswith("AI："))
         assert not pane.manual
         path = tmp_path/"out.csv"
         write_review(path, pane.report, pane.manual, advice=pane.advice)
         with path.open(encoding="utf-8-sig") as stream:
             rows=list(csv.reader(stream))
-        assert len(rows)==138 and rows[1][-2:]==["待补证据","复核所需证据。"]
+        assert len(rows)==139 and rows[1][-2:]==["待补证据","复核所需证据。"]
     finally:
         d.reject(); w.close();app.processEvents()
 

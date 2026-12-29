@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer, QUrl, Signal
@@ -38,7 +39,7 @@ from .ui_icons import (
 from .settings_dialog import SettingsDialog, load_bindings
 from .ui_theme import (
     APPEARANCE_KEY, APPEARANCE_PROPERTY, APPEARANCES, DEFAULT_APPEARANCE, PORCELAIN,
-    ICON_NORMAL, PORCELAIN_ICON, PORCELAIN_TINT, ICE, appearance_for, panel_alert, workbench_style,
+    ICON_NORMAL, PORCELAIN_ICON, PORCELAIN_TINT, ICE, LIGHT, SPACE, appearance_for, panel_alert, workbench_style,
 )
 
 FILE_FILTER = "Gerber / 钻孔文件 (*.gbr *.ger *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp *.gko *.gm1 *.drl *.xln *.rout *.zip *.rar *.tgz *.tar.gz *.odb *.odb++ *.PcbDoc);;ODB++Design (*.tgz *.tar.gz *.zip *.odb *.odb++);;Altium PCB (*.PcbDoc *.pcbdoc);;工程压缩包 (*.zip *.rar);;所有文件 (*)"
@@ -89,10 +90,10 @@ class LayerRowDelegate(QStyledItemDelegate):
         light = appearance_for(self.parent()) == PORCELAIN
         visible = layer.visible
         if light:
-            ink, dim = "#253857", "#626A78"
-            on, off = "#E6EEFF", "#EEF0F4"
-            hover, idle_off = "#F1F5FF", "#F4F5F7"
-            accent, line = "#537FD4", "#ECF0F7"
+            ink, dim = LIGHT["ink"], LIGHT["muted"]
+            on, off = LIGHT["selected"], LIGHT["disabled_bg"]
+            hover, idle_off = LIGHT["hover"], LIGHT["panel"]
+            accent, line = LIGHT["primary"], LIGHT["divider"]
         else:
             ink, dim = "#DCE9FC", "#A6ADB9"
             on, off = "#19394C", "#242C39"
@@ -281,6 +282,12 @@ class PanelizeDialog(QDialog):
     def __init__(self, main_window: "MainWindow") -> None:
         super().__init__(main_window)
         self._win = main_window
+        self._manual_bridges = {}
+        self._edge_picks = {}
+        self._edge_history = []
+        self._feature_moves = {}
+        self._feature_layout = None
+        self._bridge_layout = None
         self.setWindowTitle(f"{APP_NAME} | 拼板设计")
         self.setObjectName("panelDesigner")
         self.resize(1160, 740)
@@ -289,6 +296,7 @@ class PanelizeDialog(QDialog):
         self._status_alert = False
         self._export_alert = False
         self._on_change()
+        self.recipes.start()
         refresh_action_icons(self)
         main_window.appearance_changed.connect(self._refresh_panel_alert)
 
@@ -316,10 +324,10 @@ class PanelizeDialog(QDialog):
 
         # Keep everyday controls pinned. Only the optional sections scroll.
         self.settings_column = QWidget(self)
-        self.settings_column.setFixedWidth(334)
+        self.settings_column.setFixedWidth(328)
         form = QVBoxLayout(self.settings_column)
         form.setContentsMargins(0, 0, 0, 0)
-        form.setSpacing(9)
+        form.setSpacing(7)
         title = QLabel("拼板设置")
         title.setObjectName("sectionTitle")
         form.addWidget(title)
@@ -401,6 +409,10 @@ class PanelizeDialog(QDialog):
         arrange.addWidget(self.gap_row)
         self.gap_hint = note()
         arrange.addWidget(self.gap_hint)
+        self.contour_route = QCheckBox("异形沿边锣槽 · 工艺边同间隙留桥")
+        self.contour_route.setChecked(bool(self.profile and not self.profile.rectangular))
+        self.contour_route.setToolTip("按原板框补偿刀心，选桥需通过真实轮廓核验。取消勾选可查看候选位置。")
+
         form.addWidget(arrange_box)
 
         rail_box, rails = group("工艺边")
@@ -412,7 +424,7 @@ class PanelizeDialog(QDialog):
         self.rail_width.setToolTip("已选工艺边共用同一个每边宽度。贴合的工艺边标为通长 V 割。")
         rail_controls = QHBoxLayout()
         rail_controls.setSpacing(8)
-        for control in (self.rail_tb, self.rail_lr, QLabel("每边宽度"), self.rail_width):
+        for control in (self.rail_tb, self.rail_lr):
             rail_controls.addWidget(control)
         self.rail_width.setAccessibleName("每边工艺边宽度")
         rails.addLayout(rail_controls)
@@ -467,6 +479,8 @@ class PanelizeDialog(QDialog):
         advanced_layout = QVBoxLayout(advanced)
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         advanced_layout.setSpacing(8)
+        advanced_layout.addWidget(field("每边工艺边宽度", self.rail_width))
+        advanced_layout.addWidget(self.contour_route)
         self.routing_group, router = group("锣槽与连接桥")
         self.router_dia = spin(.5, 3.2, 1.6)
         self.mouse_bite = QCheckBox("连接桥打邮票孔")
@@ -480,6 +494,9 @@ class PanelizeDialog(QDialog):
         self.solid_tab.setSpecialValueText("不留桥")
         self.solid_tab.setToolTip("关闭邮票孔后保留实心连接桥。设为 0 将形成贯通锣槽，有散板风险。")
         router.addWidget(field("锣刀直径 Ø", self.router_dia))
+        self.route_clearance = spin(.05, 10., .15, .05)
+        self.clearance_field = field("异形板铜及原钻槽最小边距", self.route_clearance)
+        router.addWidget(self.clearance_field)
         router.addWidget(self.mouse_bite)
         router.addWidget(row(field("邮票孔径", self.mb_dia), field("孔中心间距", self.mb_space)))
         router.addWidget(row(field("每组孔数", self.mb_count), field("每边组数", self.groups)))
@@ -510,6 +527,8 @@ class PanelizeDialog(QDialog):
         alt.addWidget(self.alt_first)
         advanced_layout.addWidget(alt_box)
         self.advanced_toggle = fold("高级设置", "panel", advanced)
+        from .panel_recipes import Recipes
+        self.recipes = Recipes(self,_settings(),form)
         form.addWidget(row(self.size_toggle, self.advanced_toggle))
 
         extra = QWidget()
@@ -524,14 +543,17 @@ class PanelizeDialog(QDialog):
         self.extra_scroll.setWidgetResizable(True)
         self.extra_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.extra_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.settings_form = form
+        self.extra_layout = extra_layout
         form.addWidget(self.extra_scroll, 1)
         root.addWidget(self.settings_column)
 
         for widget in (self.cols, self.rows, self.gap_x, self.gap_y, self.rail_width, self.router_dia,
                        self.mb_dia, self.mb_space, self.mb_count, self.tooling_dia, self.fiducial_dia,
-                       self.manual_w, self.manual_h, self.groups, self.tab_shift, self.solid_tab, self.mask_outer):
+                       self.manual_w, self.manual_h, self.groups, self.tab_shift, self.solid_tab, self.mask_outer,
+                       self.route_clearance):
             widget.valueChanged.connect(self._on_change)
-        for box in (self.rail_tb, self.rail_lr, self.mouse_bite, self.alt_first, self.manual_size):
+        for box in (self.rail_tb, self.rail_lr, self.mouse_bite, self.alt_first, self.manual_size, self.contour_route):
             box.toggled.connect(self._on_change)
         for combo in (self.separation, self.alternate):
             combo.currentIndexChanged.connect(self._on_change)
@@ -539,6 +561,37 @@ class PanelizeDialog(QDialog):
     # -- right: live preview ------------------------------------------------
     def _build_preview(self) -> None:
         self.schematic = PanelSchematicCanvas(self._win.board)
+        self.schematic.bridge_edited.connect(self._edit_bridge)
+        self.schematic.bridge_message.connect(self._bridge_feedback)
+        self.edit_bridge_btn = QCheckBox("手动放置连接桥")
+        self.edit_bridge_btn.toggled.connect(self.schematic.set_bridge_edit_mode)
+        self.edge_btn = QCheckBox("曲斜边选桥")
+        self.edge_btn.setToolTip("异形沿边锣槽，每边一组，每排 2–12 个偶数孔。"
+                                 "在圆弧或斜边之间单击替换自动桥，拖动改位。小圆角请先缩短孔排。")
+        self.edge_btn.toggled.connect(lambda on: on and self.edit_bridge_btn.setChecked(False))
+        self.edit_bridge_btn.toggled.connect(lambda on: on and self.edge_btn.setChecked(False))
+        self.edge_btn.toggled.connect(self.schematic.set_edge_mode)
+        self.schematic.edge_edited.connect(self._edit_edge)
+        self.feature_btn = QCheckBox("移动 Mark / 定位孔")
+        self.feature_btn.setToolTip("直接拖动工艺边上的 Mark 或定位孔，越界或冲突会保留原位置。")
+        self.feature_btn.toggled.connect(self.schematic.set_feature_mode)
+        self.feature_btn.toggled.connect(lambda on: on and (self.edge_btn.setChecked(False),self.edit_bridge_btn.setChecked(False)))
+        self.edge_btn.toggled.connect(lambda on: on and self.feature_btn.setChecked(False))
+        self.edit_bridge_btn.toggled.connect(lambda on: on and self.feature_btn.setChecked(False))
+        self.schematic.feature_edited.connect(self._edit_feature)
+
+        self.undo_edge_btn = CyberButton("撤销选桥")
+        self.undo_edge_btn.setShortcut("Ctrl+Z")
+        self.undo_edge_btn.clicked.connect(self._undo_edge)
+        self.reset_bridges_btn = CyberButton("恢复自动位置")
+        self.reset_bridges_btn.clicked.connect(self._reset_bridges)
+        self.reset_bridges_btn.setEnabled(False)
+        self.view3d_btn = CyberButton("3D 仿真")
+        self.view3d_btn.setToolTip("查看当前有效拼板的真实孔槽、保留板框与工艺边")
+        self.view3d_btn.clicked.connect(self._preview_3d)
+        self.mechanical_btn = CyberButton("导出机械参考…")
+        self.mechanical_btn.setToolTip("仅导出工程用刀扫、保留外缘、边条和新增孔。无铜、无原钻槽，不可投产。")
+        self.mechanical_btn.clicked.connect(self.export_mechanical)
         self.export_btn = CyberButton("导出 Gerber…")
         self.export_btn.setProperty("primary", True)
         self.export_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -565,22 +618,45 @@ class PanelizeDialog(QDialog):
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(0, 0, 0, 0)
         toolbar.addStretch()
-        for b in (self.export_btn, close_btn):
+        for b in (self.mechanical_btn, self.export_btn, close_btn):
             toolbar.addWidget(b)
+        # Keep drawing tools next to the settings, not in a sprawling canvas toolbar.
+        edit_box = QGroupBox("手动微调")
+        edit_layout = QVBoxLayout(edit_box)
+        edit_layout.setSpacing(5)
+        edits = QHBoxLayout()
+        edits.setSpacing(6)
+        edits.addWidget(self.edit_bridge_btn)
+        edits.addWidget(self.edge_btn)
+        edit_layout.addLayout(edits)
+        edit_layout.addWidget(self.feature_btn,0,Qt.AlignmentFlag.AlignLeft)
+        edit_actions = QHBoxLayout()
+        edit_actions.setSpacing(6)
+        edit_actions.addWidget(self.undo_edge_btn)
+        edit_actions.addWidget(self.reset_bridges_btn)
+        edit_layout.addLayout(edit_actions)
+        self.settings_form.insertWidget(self.settings_form.count()-1, edit_box)
+        # Empty optional-scroll space becomes the review summary. Warning text remains
+        # accessible even on a small screen, and never displaces the main canvas.
+        self.extra_layout.insertWidget(self.extra_layout.count()-1,self.status)
         right = QVBoxLayout()
-        right.setSpacing(8)
+        right.setSpacing(6)
         preview_head = QLabel("拼板预览")
         preview_head.setObjectName("sectionTitle")
+        self.view_orientation = QComboBox()
+        self.view_orientation.setAccessibleName("预览方向")
+        self.view_orientation.addItems(["自动适配","原始方向","旋转视图 90°"])
+        self.view_orientation.setToolTip("仅旋转画面，不修改拼板、选位坐标或 Gerber 导出")
+        self.view_orientation.currentIndexChanged.connect(
+            lambda i: self.schematic.set_view_orientation(("auto","original","rotate")[i]))
         preview_head_row = QHBoxLayout()
         preview_head_row.addWidget(preview_head)
+        preview_head_row.addWidget(self.view3d_btn)
         preview_head_row.addStretch()
-        tag = QLabel("PANEL / ARRAY")
-        tag.setObjectName("sectionTag")
-        preview_head_row.addWidget(tag)
+        preview_head_row.addWidget(self.view_orientation)
         right.addLayout(preview_head_row)
         right.addWidget(self.result_label)
         right.addWidget(self.schematic, 1)
-        right.addWidget(self.status)
         right.addWidget(self.export_note)
         right.addLayout(toolbar)
         self.layout().addLayout(right, 1)
@@ -597,6 +673,8 @@ class PanelizeDialog(QDialog):
                       if sep != "none" and (tb or lr) and inner > 0 else 0.0)
         return PanelParams(
             cols=self.cols.value(), rows=self.rows.value(),
+            contour_route=(self.contour_route.isChecked() and sep == "route"),
+            route_clearance=self.route_clearance.value(),
             gap_x=self.gap_x.value(), gap_y=self.gap_y.value(),
             rail_top=tb, rail_bottom=tb, rail_left=lr, rail_right=lr,
             rail_width=self.rail_width.value(), separation=sep,
@@ -609,7 +687,92 @@ class PanelizeDialog(QDialog):
             solid_tab_width=self.solid_tab.value(), fiducial_mask_opening=mask_extra,
             unit_width=self.manual_w.value() if self.manual_size.isChecked() else None,
             unit_height=self.manual_h.value() if self.manual_size.isChecked() else None,
+            manual_bridge_centers=tuple((*key,centers) for key,centers in sorted(self._manual_bridges.items())),
+            edge_picks=tuple((*k,v) for k,v in sorted(self._edge_picks.items())),
+            feature_moves=tuple((*k,*v) for k,v in sorted(self._feature_moves.items())),
         )
+
+    def _bridge_feedback(self, message):
+        self.status.setText(message + "\n现有方案保持不变。")
+        self._set_panel_alert(True)
+
+    def _edit_feature(self, kind, index, x, y):
+        if not self.schematic.plan or self._export_reason(self.schematic.plan):
+            return self._bridge_feedback("请先得到可完整导出的拼板方案")
+        candidate=dict(self._feature_moves)
+        candidate[kind,index]=(x,y)
+        params=replace(self._params(),feature_moves=tuple((*k,*v) for k,v in sorted(candidate.items())))
+        try:
+            plan=self.schematic.plan_for(params)
+            reason=self._export_reason(plan,params)
+            points=plan.tooling if kind=="tooling" else plan.fiducials
+            if reason or not 0<=index<len(points) or abs(points[index].x-x)>1e-6 or abs(points[index].y-y)>1e-6:
+                raise ValueError(reason or "选位未通过全层验证")
+        except (ValueError,MemoryError) as e:
+            return self._bridge_feedback(str(e))
+        self._feature_moves=candidate
+        self._on_change()
+
+    def _edit_edge(self, key, at, cross):
+        # Pointer proximity proposes neighbours. Only two proven contact
+        # points on the real contours can authorize a placement.
+        picks = dict(self._edge_picks)
+        picks[key] = at
+        trial = replace(self._params(),edge_picks=tuple((*k,v) for k,v in sorted(picks.items())))
+        try:
+            plan = self.schematic.plan_for(trial)
+            if not plan.route_proof and not plan.pending_edge_bridges:
+                raise ValueError(plan.export_block_reason or "无法核验曲斜边接点")
+            edge = next((b for b in plan.visible_edge_bridges if b.key==key),None)
+            if edge is None:
+                raise ValueError("所选间隙没有有效桥")
+            a,b = (pt.x if key[0]=="X" else pt.y for pt in edge.contacts)
+            if not a <= cross <= b:
+                raise ValueError("光标未落在两侧真实接点之间")
+        except ValueError as error:
+            self._bridge_feedback(str(error))
+            return
+        if self._edge_picks != picks:
+            self._edge_history.append(self._edge_picks)
+            self._edge_picks = picks
+        self._on_change()
+
+    def _undo_edge(self):
+        if self._edge_history:
+            self._edge_picks = self._edge_history.pop()
+            self._on_change()
+
+    def _reset_bridges(self):
+        self._edge_picks.clear()
+        self._edge_history.clear()
+        self._manual_bridges.clear()
+        self._feature_moves.clear()
+        self._on_change()
+
+    def _edit_bridge(self, key, centers):
+        # Trial the exact same planner before committing. A rejected edit
+        # cannot leave stale displayed geometry or modify the export result.
+        manual = dict(self._manual_bridges)
+        manual[key] = centers
+        trial = replace(self._params(),manual_bridge_centers=tuple(
+            (*k,v) for k,v in sorted(manual.items())))
+        try:
+            plan = self.schematic.plan_for(trial)
+            if plan.profile.rectangular and plan.export_block_reason:
+                raise ValueError(plan.export_block_reason)
+            if trial.contour_route and not plan.route_proof:
+                raise ValueError(plan.export_block_reason or "无法核验该连接桥")
+            if not plan.profile.rectangular and not trial.contour_route:
+                if not plan.preview_bridge_holes or not any(x.key==key for x in plan.bridge_lanes):
+                    raise ValueError("该位置没有已核验的共同直边")
+                collision = next((w for w in plan.warnings if "与原始钻孔/槽孔相碰" in w),None)
+                if collision:
+                    raise ValueError(collision)
+        except ValueError as error:
+            self._bridge_feedback(str(error))
+            return
+        self._manual_bridges = manual
+        self._on_change()
 
     def _fit_limit(self) -> None:
         if not self.unit_size:
@@ -617,7 +780,9 @@ class PanelizeDialog(QDialog):
         p = self._params()
         w, h = p.unit_width or self.unit_size.width, p.unit_height or self.unit_size.height
         def capacity(limit, rails, span, gap):
-            return min(50, math.floor((limit - rails*p.rail_width + gap + 1e-8)/(span + gap)))
+            frame = rails * (p.rail_width + (gap if p.contour_route else 0))
+            # Reserve the outside tool and chord tolerance of the retained edge.
+            return min(50, math.floor((limit-frame+gap-(.01 if p.contour_route else 0)+1e-8)/(span+gap)))
         nx = capacity(self.max_w.value(), p.rail_left + p.rail_right, w, p.gap_x)
         ny = capacity(self.max_h.value(), p.rail_top + p.rail_bottom, h, p.gap_y)
         if min(nx, ny) <= 0:
@@ -647,7 +812,28 @@ class PanelizeDialog(QDialog):
             field.setVisible(not scored)
         self.gap_row.setVisible(not all(self._scored_axes))
         p = self._params()
-        self.gap_hint.setText({
+        layout = (p.cols,p.rows,p.separation,p.alternate,p.first_alternate,
+                  p.unit_width,p.unit_height,p.mouse_bite,p.solid_tab_width>0,
+                  p.contour_route, p.rail_top if p.contour_route else None,
+                  p.rail_left if p.contour_route else None)
+        if self._bridge_layout is not None and layout != self._bridge_layout:
+            self._manual_bridges.clear()
+            self._edge_picks.clear()
+            self._edge_history.clear()
+            p = self._params()
+        self._bridge_layout = layout
+        feature_layout=(p.cols,p.rows,p.gap_x,p.gap_y,p.separation,p.contour_route,
+                        p.rail_top,p.rail_left,p.rail_width,p.tooling_hole_diameter,
+                        p.fiducial_diameter,p.fiducial_mask_opening,p.unit_width,p.unit_height)
+        feature_reset=bool(self._feature_moves and self._feature_layout is not None and feature_layout!=self._feature_layout)
+        if feature_reset:
+            self._feature_moves.clear()
+            p=self._params()
+        self._feature_layout=feature_layout
+        self.contour_route.setVisible(bool(self.profile and not self.profile.rectangular
+                                             and p.separation == "route"))
+        self.clearance_field.setVisible(p.contour_route)
+        self.gap_hint.setText("工艺边与单板之间也留出相应净间隙。" if p.contour_route else {
             "none": "仅排布图层；不生成分板刀路。",
             "vcut": "双向 V 割，间隙固定为 0。",
             "x_vcut": "X 向 V 割，间隙为 0。",
@@ -667,6 +853,8 @@ class PanelizeDialog(QDialog):
         rails = p.rail_top or p.rail_left
         with_features = rails and p.separation != "none"
         self.rail_width.setEnabled(rails)
+        self.rail_width.setToolTip("异形锣槽在边条和单板间留出净间隙，并以邮票孔连接桥相连。" if p.contour_route
+                                   else "已选工艺边共用同一个每边宽度。贴合的工艺边标为通长 V 割。")
         self.fiducial_group.setVisible(with_features)
         for widget in (self.tooling_dia, self.fiducial_dia):
             widget.setEnabled(with_features)
@@ -680,12 +868,35 @@ class PanelizeDialog(QDialog):
             mark = (f"Mark 外 Ø{self.mask_outer.value():g} / 内 Ø{p.fiducial_diameter:g}"
                     if p.fiducial_diameter else "Mark 关闭")
             summary = f"{hole} · {mark}"
-        self.rail_summary.setText(summary)
+            if routed and p.mouse_bite:
+                summary += f" · 邮票孔 Ø{p.mouse_bite_diameter:g} × {p.mouse_bite_count} / 间距 {p.mouse_bite_spacing:g}"
+        self.recipes.sync()
+        self.rail_summary.setText((f"边宽 {p.rail_width:g} · " if with_features else "") + summary)
         self.alt_first.setEnabled(p.alternate != "none")
         self.manual_fields.setVisible(self.manual_size.isChecked())
 
         self.schematic.set_params(p)
         plan = self.schematic.plan
+        can_edit = bool(plan and plan.bridge_lanes and p.mouse_bite)
+        self.edit_bridge_btn.setEnabled(can_edit)
+        if not can_edit:
+            self.edit_bridge_btn.setChecked(False)
+        from .panelplan import copper_stack_error
+        self.edge_btn.setVisible(p.contour_route)
+        self.undo_edge_btn.setVisible(p.contour_route)
+        can_pick = bool(p.contour_route and plan and not plan.profile.export_block_reason
+                        and not plan.profile.rectangular and not copper_stack_error(self._win.board.layers)
+                        and p.mouse_bite and p.groups==1 and 2<=p.mouse_bite_count<=12
+                        and not p.mouse_bite_count%2)
+        self.edge_btn.setEnabled(can_pick)
+        if not can_pick:
+            self.edge_btn.setChecked(False)
+        self.undo_edge_btn.setEnabled(bool(self._edge_history))
+        self.reset_bridges_btn.setEnabled(bool(self._manual_bridges or self._edge_picks or self._feature_moves))
+        can_move=bool(plan and (plan.tooling or plan.fiducials) and not self._export_reason(plan,p))
+        self.feature_btn.setEnabled(can_move)
+        if not can_move:
+            self.feature_btn.setChecked(False)
         valid = plan is not None and plan.object_estimate <= MAX_BUILD_OBJECTS
         export_reason = self._export_reason(plan, p)
         if plan is None and p.fiducial_mask_opening < 0:
@@ -693,9 +904,14 @@ class PanelizeDialog(QDialog):
         reference_only = bool(getattr(plan, "array_reference_only", False))
         self.export_btn.setText("导出阵列参考..." if reference_only else "导出 Gerber...")
         self.export_btn.setEnabled(valid and not export_reason)
+        self.view3d_btn.setEnabled(valid and not export_reason and not reference_only)
+        self.mechanical_btn.setVisible(p.contour_route)
+        self.mechanical_btn.setEnabled(bool(valid and plan.route_proof))
         if export_reason:
             export_tip = export_reason
             export_line = "暂不能导出：" + export_reason if plan else "不能导出。请修正上方提示。"
+            if plan and plan.route_proof:
+                export_line = "仅机械参考，缺原铜层和原钻槽，不可投产。全层受限 · " + export_reason
         elif reference_only:
             export_tip = export_line = "仅导出图层阵列参考，不含分板刀路，不可投产。"
         else:
@@ -717,13 +933,21 @@ class PanelizeDialog(QDialog):
             f"{p.cols} × {p.rows} · {len(plan.cells)} 只    |    "
             f"拼板 {r-l:.3f} × {t-b:.3f} mm    |    利用率 {plan.utilisation:.1%}")
         warnings = [message for message in plan.warnings if message != export_reason]
+        if len(warnings)>5 and plan.visible_edge_bridges:
+            warnings = warnings[:4]+[f"共 {len(plan.visible_edge_bridges)} 段曲斜边选桥，详见复核清单"]
         dimensions = (
             f"原板 {self.unit_size.width:g} × {self.unit_size.height:g} mm · "
             if self.unit_size else "")
         self.status.setText(
             dimensions + f"步距 X {plan.pitch[0]:.3f} / Y {plan.pitch[1]:.3f} mm"
-            f"  ·  桥 {len(plan.tabs)} / 邮票孔 {len(plan.bites)} / 定位孔 {len(plan.tooling)} / Mark {len(plan.fiducials)}"
+            + (f"  ·  预览候选桥 {sum(len(x.centers) for x in plan.bridge_lanes)} / 候选孔 {len(plan.preview_bridge_holes)}"
+             if plan.preview_bridge_holes else
+             f"  ·  桥 {len(plan.tabs)} / 邮票孔 {len(plan.bites)} / 定位孔 {len(plan.tooling)} / Mark {len(plan.fiducials)}")
             + ("\n" + "；".join(warnings) if warnings else ""))
+        if feature_reset:
+            self.status.setText(self.status.text()+"\n阵列或工艺边尺寸已变更，定位孔 / Mark 恢复自动位置。")
+        elif self._feature_moves:
+            self.status.setText(self.status.text()+f"\n已手动调整 {len(self._feature_moves)} 个工艺边特征。")
         self.status.setToolTip(plan.profile.source)
 
     def _build(self) -> "PanelResult | None":
@@ -736,6 +960,15 @@ class PanelizeDialog(QDialog):
             return None
         finally:
             QApplication.restoreOverrideCursor()
+
+    def _preview_3d(self) -> None:
+        if not self.view3d_btn.isEnabled():
+            return
+        result = self._build()
+        if result is not None:
+            from .viewer3d import show_viewer
+            show_viewer(self,self._win.board,result,mask=self._win.canvas.mask_preset,
+                        finish=self._win.canvas.finish_preset)
 
     def preview(self) -> None:
         """Build the panel and show it as a bare 简易图 in its own preview window."""
@@ -752,13 +985,34 @@ class PanelizeDialog(QDialog):
         if p.fiducial_mask_opening < 0:
             return (f"Mark 外圈开窗 Ø{self.mask_outer.value():g} mm "
                     f"不能小于内圈铜点 Ø{p.fiducial_diameter:g} mm。")
-        if self._win.board.preview_only_reason:
-            return self._win.board.preview_only_reason
+        if p.contour_route and plan and not plan.route_proof and plan.export_block_reason:
+            return plan.export_block_reason
+        if self._win.board.preview_only_reason or self._win.board.production_export_reason:
+            return self._win.board.preview_only_reason or self._win.board.production_export_reason
         if plan is None:
             return self.schematic.error or "当前参数没有可导出的拼板"
         if plan.object_estimate > MAX_BUILD_OBJECTS:
             return "图元超出上限，请缩小拼板"
         return getattr(plan, "export_block_reason", "")
+
+    def export_mechanical(self):
+        from .panel_mechanical import export_mechanical_reference
+        if not self.schematic.plan or not self.schematic.plan.route_proof:
+            QMessageBox.warning(self, "机械参考不可用", self._export_reason(self.schematic.plan))
+            return
+        base = QFileDialog.getExistingDirectory(self, "选择机械参考存放目录", remembered_folder())
+        if not base:
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            destination = export_mechanical_reference(self._win.board, self._params(), base)
+        except (OSError, ValueError, MemoryError) as error:
+            QMessageBox.warning(self, "机械参考导出失败", str(error))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "已回读机械参考",
+                                f"{destination}\n不含电路图层、原钻槽或 Mark，不可投产。")
 
     def export(self) -> None:
         reason = self._export_reason(self.schematic.plan)
@@ -902,7 +1156,7 @@ class MainWindow(QMainWindow):
         self.canvas = GerberCanvas()
         root.addWidget(self._header())
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.splitter.setHandleWidth(1)
+        self.splitter.setHandleWidth(4)
         self.splitter.addWidget(self._sidebar())
         self.canvas_host = QWidget(self.splitter)
         canvas_grid = QGridLayout(self.canvas_host)
@@ -925,8 +1179,8 @@ class MainWindow(QMainWindow):
         strip = QFrame()
         strip.setObjectName("inspectionStrip")
         layout = QHBoxLayout(strip)
-        layout.setContentsMargins(14, 5, 14, 5)
-        layout.setSpacing(11)
+        layout.setContentsMargins(SPACE["md"], SPACE["xs"], SPACE["md"], SPACE["xs"])
+        layout.setSpacing(SPACE["md"])
         self.coordinates_readout = QLabel()
         self.coordinates_readout.setObjectName("inspectionXY")
         self.coordinates_readout.setMinimumWidth(222)
@@ -1066,7 +1320,7 @@ class MainWindow(QMainWindow):
 
     def _resize_sim_controls(self, width: int) -> None:
         if hasattr(self, "header_rows"):
-            stacked = width < 1000
+            stacked = width < 1240
             header = self.sim_controls.parentWidget()
             if self.header_actions.indexOf(self.sim_controls) >= 0 and stacked:
                 self.header_actions.removeWidget(self.sim_controls)
@@ -1074,8 +1328,8 @@ class MainWindow(QMainWindow):
             elif self.header_rows.indexOf(self.sim_controls) >= 0 and not stacked:
                 self.header_rows.removeWidget(self.sim_controls)
                 self.header_actions.addWidget(self.sim_controls, 0, Qt.AlignmentFlag.AlignVCenter)
-            header.setFixedHeight(110 if stacked and not self.sim_controls.isHidden() else 74)
-            self.header_actions.setSpacing(3 if stacked else 6)
+            header.setFixedHeight(104 if stacked and not self.sim_controls.isHidden() else 64)
+            self.header_actions.setSpacing(SPACE["xs"] if stacked else SPACE["sm"])
         compact = width < 1100
         self.sim_material_btn.setText("配色 ▾" if compact else "板面配色 ▾")
         for button in (self.sim_material_btn, self.front_btn, self.side_btn):
@@ -1084,15 +1338,15 @@ class MainWindow(QMainWindow):
     def _header(self) -> QWidget:
         header = ChromeHeader()
         header.setObjectName("header")
-        header.setFixedHeight(74)
+        header.setFixedHeight(64)
         header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.header_rows = QVBoxLayout(header)
         self.header_rows.setContentsMargins(0, 0, 0, 0)
         self.header_rows.setSpacing(0)
         self.header_actions = layout = QHBoxLayout()
         self.header_rows.addLayout(layout)
-        layout.setContentsMargins(14, 8, 14, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(SPACE["md"], SPACE["sm"], SPACE["md"], SPACE["sm"])
+        layout.setSpacing(SPACE["sm"])
         title_column = QVBoxLayout()
         title_column.setSpacing(1)
         subtitle = QLabel(APP_NAME)
@@ -1182,6 +1436,10 @@ class MainWindow(QMainWindow):
         self.sim_btn.setToolTip("实物仿真效果图（阻焊/焊盘/丝印/钻孔）")
         self.sim_btn.clicked.connect(lambda: self._set_material_view("sim"))
         layout.addWidget(self.sim_btn)
+        self.view3d_btn = CyberButton("3D 仿真")
+        self.view3d_btn.setToolTip("旋转检查真实裸板，或载入 SOP 装配参考模型")
+        self.view3d_btn.clicked.connect(self._open_3d_view)
+        layout.addWidget(self.view3d_btn)
         divider()
         self.analysis_btn = CyberButton("更多 ▼")
         self.analysis_btn.setAccessibleName("更多工具")
@@ -1193,6 +1451,16 @@ class MainWindow(QMainWindow):
         self.dfm_action = self.analysis_menu.addAction(DFM_REVIEW_TITLE)
         self.dfm_action.setToolTip("检查 Gerber 的制造风险，支持定位问题和导出 CSV")
         self.dfm_action.triggered.connect(lambda: show_dfm(self))
+        # A frequent workflow should not require opening the overflow menu.
+        self.dfm_btn = CyberButton(DFM_REVIEW_TITLE)
+        self.dfm_btn.setObjectName("primaryDfmEntry")
+        self.dfm_btn.setProperty("accent", True)
+        self.dfm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dfm_btn.setToolTip(self.dfm_action.toolTip())
+        self.dfm_btn.clicked.connect(self.dfm_action.trigger)
+        layout.addWidget(self.dfm_btn)
+        set_action_icon(self.dfm_btn, "dfm")
+        self.dfm_btn.setVisible(self.width() >= 900)
         self.panel_action = self.analysis_menu.addAction("拼板设计")
         self.panel_action.setToolTip("阵列、工艺边、V 割、邮票孔及 Gerber 导出")
         self.panel_action.triggered.connect(self._open_panel_dialog)
@@ -1229,8 +1497,8 @@ class MainWindow(QMainWindow):
         side.setMinimumWidth(224)
         side.setMaximumWidth(390)
         layout = QVBoxLayout(side)
-        layout.setContentsMargins(14, 14, 13, 12)
-        layout.setSpacing(10)
+        layout.setContentsMargins(SPACE["sm"], SPACE["md"], SPACE["sm"], SPACE["md"])
+        layout.setSpacing(SPACE["sm"])
         self.layer_tree = LayerTree()
         self.layer_tree.setObjectName("layerTree")
         self.layer_tree.setAccessibleName("图层列表")
@@ -1251,8 +1519,8 @@ class MainWindow(QMainWindow):
         silk_box = QFrame()
         silk_box.setObjectName("layerControls")
         silk_layout = QVBoxLayout(silk_box)
-        silk_layout.setContentsMargins(9, 6, 9, 5)
-        silk_layout.setSpacing(3)
+        silk_layout.setContentsMargins(SPACE["sm"], SPACE["sm"], SPACE["sm"], SPACE["sm"])
+        silk_layout.setSpacing(SPACE["xs"])
         label_row = QHBoxLayout()
         self.silk_title = QLabel("丝印不透明度")
         self.silk_title.setObjectName("silkTitle")
@@ -1281,6 +1549,8 @@ class MainWindow(QMainWindow):
             show_brand = self.width() >= 1100
             self.app_subtitle.setVisible(show_brand)
             self.brand_descriptor.setVisible(show_brand)
+        if hasattr(self, "dfm_btn"):
+            self.dfm_btn.setVisible(self.width() >= 900)
         if hasattr(self, "sim_controls"):
             self._resize_sim_controls(self.width())
 
@@ -1388,6 +1658,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"已加载，{len(warnings)} 条解析提示（详见图元提示）", 12000)
         else:
             self.statusBar().showMessage(f"已加载 {len(board.layers)} 层 · 本地处理完成", 8000)
+
+    def _open_3d_view(self) -> None:
+        from .viewer3d import show_viewer
+        show_viewer(self,self.board,mask=self.canvas.mask_preset,finish=self.canvas.finish_preset)
 
     def _open_panel_dialog(self) -> None:
         if not self.board.layers:
@@ -1572,7 +1846,7 @@ class MainWindow(QMainWindow):
         state = "可见" if layer.visible else "隐藏"
         item.setData(0, Qt.ItemDataRole.AccessibleTextRole, f"{item.text(0)}，{state}")
         if self._appearance == PORCELAIN:
-            ink = "#253857" if layer.visible else "#626A78"
+            ink = LIGHT["ink"] if layer.visible else LIGHT["muted"]
         else:
             ink = "#DCE9FC" if layer.visible else "#A6ADB9"
         item.setForeground(0, QColor(ink))

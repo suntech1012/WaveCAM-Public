@@ -5,12 +5,17 @@ slot is explicit cutter sweeps, NOT the board's outer contour or a V-score.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import ceil, cos, hypot, isfinite, pi
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
+
+if TYPE_CHECKING:
+    from .panel_contour import RouteProof
+    from .panel_edge_bridge import EdgeBridge
 
 from .model import Board, Bounds, Layer, Point, arc_points
 from .macro_export import is_macro
+from .macro_transform import macro_alternate_supported
 
 Box = tuple[float, float, float, float]
 Segment = tuple[Point, Point, str]
@@ -55,6 +60,17 @@ class PanelParams:
     first_alternate: bool = False
     unit_width: float | None = None
     unit_height: float | None = None
+    # (axis, seam index, adjacent unit index, local centre positions in mm).
+    # Omitted lanes use uniform automatic placement.
+    manual_bridge_centers: tuple[tuple[str, int, int, tuple[float, ...]], ...] = ()
+    # Opt in explicitly in code. The dialog selects this for irregular profiles.
+    contour_route: bool = False
+    route_clearance: float = 0.15  # review threshold, mm
+    # Replaces the single automatic bridge on each selected seam.
+    # (axis, seam, segment, mm from the start of this segment along the seam)
+    edge_picks: tuple[tuple[str, int, int, float], ...] = ()
+    # (kind, original index, absolute x/y mm); never part of a global preset.
+    feature_moves: tuple[tuple[str, int, float, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +83,37 @@ class Profile:
     export_block_reason: str = "未核验单板外框，不生成刀路或导出"
     array_evidence: str = ""  # if not empty, only the explicit artwork-array mode may export
     arc_margin: float = 0.0  # maximum difference between arc and preview chord
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeLane:
+    axis: str
+    seam: int
+    segment: int
+    start: float
+    gap: float
+    origin: float
+    span: float
+    width: float
+    centers: tuple[float, ...]
+    windows: tuple[tuple[float, float], ...]
+
+    @property
+    def key(self):
+        return self.axis, self.seam, self.segment
+
+    def box(self, center: float) -> Box:
+        a, b = self.origin + center - self.width/2, self.origin + center + self.width/2
+        return ((self.start,a,self.start+self.gap,b) if self.axis == "X"
+                else (a,self.start,b,self.start+self.gap))
+
+    def hole_points(self, p: PanelParams, center: float) -> list[Point]:
+        d, step, count = p.mouse_bite_diameter, p.mouse_bite_spacing, p.mouse_bite_count
+        offsets = (d/2, self.gap-d/2) if self.gap >= 2*d+.1 else (self.gap/2,)
+        return [Point(self.start+z, self.origin+center+(i-(count-1)/2)*step)
+                if self.axis == "X" else
+                Point(self.origin+center+(i-(count-1)/2)*step, self.start+z)
+                for z in offsets for i in range(count)]
 
 
 @dataclass(slots=True)
@@ -84,7 +131,7 @@ class PanelPlan:
     tooling_diameter: float
     fiducials: list[Point]
     fiducial_diameter: float
-    tabs: list[Box]
+    tabs: list[Box | EdgeBridge]
     pitch: tuple[float, float]
     profile: Profile
     warnings: list[str]
@@ -94,6 +141,16 @@ class PanelPlan:
     export_block_reason: str = ""
     array_reference_only: bool = False
     fiducial_mask_diameter: float = 0.0
+    bridge_lanes: list[BridgeLane] = field(default_factory=list)
+    preview_bridge_holes: list[Point] = field(default_factory=list)
+    route_proof: RouteProof | None = None
+    # Local contact candidates only. Never expose them as CAM before the
+    # remaining seams have been picked and the entire panel is proved.
+    pending_edge_bridges: tuple[EdgeBridge, ...] = ()
+
+    @property
+    def visible_edge_bridges(self):
+        return self.route_proof.edge_bridges if self.route_proof else self.pending_edge_bridges
 
 
 def _near(a: Point, b: Point, tolerance: float = EPS) -> bool:
@@ -368,6 +425,22 @@ def _validate_numbers(p: PanelParams):
     if min(p.gap_x, p.gap_y, p.tooling_hole_diameter, p.fiducial_diameter,
            p.fiducial_mask_opening, p.solid_tab_width) < 0:
         raise ValueError("板间隙、直径、开窗扩展及桥宽不能为负值")
+    seen = set()
+    for axis, seam, segment, centers in p.manual_bridge_centers:
+        modes = MODES[p.separation]
+        if (axis not in {"X","Y"} or not isinstance(seam,int) or not isinstance(segment,int)
+                or not (1 <= seam < (p.cols if axis == "X" else p.rows)
+                        or (p.contour_route and p.separation == "route" and (
+                            (axis == "X" and ((seam == 0 and p.rail_left) or (seam == p.cols and p.rail_right)))
+                            or (axis == "Y" and ((seam == 0 and p.rail_bottom) or (seam == p.rows and p.rail_top))))))
+                or not 0 <= segment < (p.rows if axis == "X" else p.cols)
+                or modes[0 if axis == "X" else 1] != "route"
+                or not (p.mouse_bite or p.solid_tab_width > 0)
+                or not 1 <= len(centers) <= 10
+                or not all(isinstance(x,(int,float)) and isfinite(x) for x in centers)
+                or (axis,seam,segment) in seen):
+            raise ValueError("手动连接桥与当前阵列不匹配，请恢复自动位置")
+        seen.add((axis,seam,segment))
     if any((p.rail_left, p.rail_right, p.rail_top, p.rail_bottom)) and p.rail_width < 3:
         raise ValueError("启用工艺边时边宽至少为 3 mm")
 
@@ -427,7 +500,8 @@ def _rail_features(p: PanelParams, vertical: bool, lo: float, hi: float, line: f
 
 def _routed_gap(p: PanelParams, vertical: bool, start: float, gap: float,
                 lo: float, hi: float, n: int, span: float, pitch: float,
-                cuts: list[Segment], bites: list[Point], tabs: list[Box]):
+                cuts: list[Segment], bites: list[Point], tabs: list[Box],
+                *, seam: int, lanes: list[BridgeLane], overrides):
     """Clear the *whole* gap. Break every sweep for bridges; reserve round tool caps."""
     bit = p.router_bit_diameter
     axis = "X" if vertical else "Y"
@@ -448,23 +522,25 @@ def _routed_gap(p: PanelParams, vertical: bool, start: float, gap: float,
     cursor = lo
     if bridge > EPS:
         for row in range(n):
-            for group in range(p.groups):
-                centre = lo + row*pitch + (group+0.5)*span/p.groups + p.tab_shift
+            unit_low = lo + row*pitch
+            margin = bridge/2+bit+2*EPS
+            centers = tuple(sorted(overrides.get((axis,seam,row),
+                            tuple((group+.5)*span/p.groups+p.tab_shift
+                                  for group in range(p.groups)))))
+            lane = BridgeLane(axis,seam,row,start,gap,unit_low,span,bridge,centers,
+                              ((margin,span-margin),) if margin <= span-margin else ())
+            lanes.append(lane)
+            for local_center in centers:
+                centre = unit_low+local_center
                 a, b = centre - bridge/2, centre + bridge/2
-                unit_low = lo + row*pitch
                 if (a - unit_low < bit + EPS or unit_low + span - b < bit + EPS
                         or a - cursor < bit + EPS):
                     raise ValueError(f"{axis} 向连接桥放不下，请减少孔数、组数、偏移或桥宽")
                 intervals.append((cursor, a))
                 cursor = b
-                tabs.append((start, a, start+gap, b) if vertical else (a, start, b, start+gap))
+                tabs.append(lane.box(local_center))
                 if p.mouse_bite:
-                    # Dual rows near both break lines if there is material between them.
-                    offsets = (d/2, gap-d/2) if gap >= 2*d + 0.1 else (gap/2,)
-                    for z in offsets:
-                        for i in range(count):
-                            along = centre + (i-(count-1)/2)*step
-                            bites.append(Point(start+z, along) if vertical else Point(along, start+z))
+                    bites.extend(lane.hole_points(p,local_center))
     intervals.append((cursor, hi))
     # A single pass for equal bit/gap. Wider channels need overlapping parallel passes.
     steps = max(0, ceil((gap-bit-EPS)/(0.8*bit)))
@@ -478,6 +554,172 @@ def _routed_gap(p: PanelParams, vertical: bool, start: float, gap: float,
                 raise ValueError("锣槽没有足够的起落刀空间，请调整刀径或连接桥")
             v0, v1 = (Point(at, a), Point(at, b)) if vertical else (Point(a, at), Point(b, at))
             cuts.append((v0, v1, "route"))
+
+
+def cell_transform(box: Box, dx: float, dy: float, alternate: bool, mode: str):
+    """One shared source-to-panel transform for artwork and safety geometry."""
+    l, b, r, t = box
+    sx = -1 if alternate and mode != "flip_y" else 1
+    sy = -1 if alternate and mode != "flip_x" else 1
+    return sx, sy, dx + (l+r if sx < 0 else 0), dy + (b+t if sy < 0 else 0)
+
+
+def _common_windows(a, b, margin):
+    """Ranges of centre coordinates whose bridge and cutter caps fit on both edges."""
+    return tuple((max(x,u)+margin,min(y,v)-margin)
+                 for x,y in a for u,v in b if min(y,v)-max(x,u) >= 2*margin)
+
+
+def _straight_edge_spans(profile: Profile, axis: str, positive: bool, along_flip: bool):
+    """Only exact straight exterior segments on the nominal envelope, never a curve chord."""
+    b = profile.bounds
+    transverse = b.right if positive and axis=="X" else b.left if axis=="X" else b.top if positive else b.bottom
+    low, high = (b.bottom,b.top) if axis=="X" else (b.left,b.right)
+    intervals = []
+    for p,q in _segments(profile.contours[0]):
+        a,c = (p.x,q.x) if axis=="X" else (p.y,q.y)
+        if max(abs(a-transverse),abs(c-transverse)) > 1e-8:
+            continue
+        v,w = sorted((p.y,q.y) if axis=="X" else (p.x,q.x))
+        if w-v <= EPS:
+            continue
+        intervals.append((high-w,high-v) if along_flip else (v-low,w-low))
+    spans = []
+    for v,w in sorted(intervals):
+        if spans and v <= spans[-1][1]+1e-8:
+            spans[-1] = (spans[-1][0],max(w,spans[-1][1]))
+        else:
+            spans.append((v,w))
+    return spans
+
+
+def _irregular_bridge_preview(profile, p, cells, array, pitch, modes, overrides, *, rails=False, guard=0.):
+    """Common straight exterior spans. Cutter and material checks are separate."""
+    if not p.mouse_bite or not profile.contours:
+        return [], [], 0
+    bit, d, step, count = p.router_bit_diameter, p.mouse_bite_diameter, p.mouse_bite_spacing, p.mouse_bite_count
+    if bit < .1 or d <= 0 or step <= d or not isinstance(count,int) or not 2 <= count <= 40 or not 1 <= p.groups <= 10:
+        raise ValueError("邮票孔或锣刀参数无效")
+    bridge = (count-1)*step+d+.2
+    margin = bridge/2+bit+profile.arc_margin+2*guard+2*EPS
+    l,b,_,_ = array
+    px,py = pitch
+    w,h = profile.bounds.width,profile.bounds.height
+    cache = {}
+    def spans(axis, positive, alt):
+        sx,sy,_,_ = cell_transform((profile.bounds.left,profile.bounds.bottom,
+                                     profile.bounds.right,profile.bounds.top),0,0,alt,p.alternate)
+        if (sx if axis=="X" else sy) < 0:
+            positive = not positive
+        flip = (sy if axis=="X" else sx) < 0
+        key = axis,positive,flip
+        if key not in cache:
+            cache[key] = _straight_edge_spans(profile,*key)
+        return cache[key]
+    lanes, holes, missing = [], [], 0
+    selected = {pick[:3] for pick in p.edge_picks}
+    for axis, nseams, nsegments, span, gap, base, delta, origin0, advance in (
+            ("X",p.cols-1,p.rows,h,p.gap_x,l,px,b,py),
+            ("Y",p.rows-1,p.cols,w,p.gap_y,b,py,l,px)):
+        if modes[0 if axis=="X" else 1] != "route":
+            continue
+        low, high = ((p.rail_left, p.rail_right) if axis == "X" else (p.rail_bottom, p.rail_top))
+        for seam in range(0 if rails and low else 1, nseams+1+int(rails and high)):
+            for idx in range(nsegments):
+                a,b_idx = ((idx*p.cols+seam-1,idx*p.cols+seam) if axis=="X"
+                           else ((seam-1)*p.cols+idx,seam*p.cols+idx))
+                before = [(0.,span)] if seam == 0 else spans(axis,True,cells[a][2])
+                after = [(0.,span)] if seam > nseams else spans(axis,False,cells[b_idx][2])
+                windows = (_common_windows(before,after,margin) if gap >= max(bit,d+.1) else ())
+                key = axis,seam,idx
+                if rails and key in selected:
+                    continue
+                desired = overrides.get(key)
+                if desired is None:
+                    centers = []
+                    for j in range(p.groups):
+                        target = (j+.5)*span/p.groups+p.tab_shift
+                        valid = [(max(lo, centers[-1]+bridge+bit+2*guard+2*EPS) if centers else lo, hi)
+                                 for lo,hi in windows]
+                        options = [max(lo,min(target,hi)) for lo,hi in valid if lo <= hi]
+                        if options:
+                            centers.append(min(options,key=lambda x:abs(x-target)))
+                    missing += p.groups-len(centers)
+                else:
+                    centers = sorted(desired)
+                    if (any(not any(lo-EPS<=x<=hi+EPS for lo,hi in windows) for x in centers)
+                            or any(y-x < bridge+bit+2*guard+EPS for x,y in zip(centers,centers[1:]))):
+                        raise ValueError(f"{axis} 向手动桥超出两板真实直边共同区间或过于靠近")
+                lane = BridgeLane(axis,seam,idx,base+seam*delta-gap,gap,origin0+idx*advance,
+                                  span,bridge,tuple(centers),windows)
+                if windows:
+                    lanes.append(lane)
+                    for center in lane.centers:
+                        holes.extend(lane.hole_points(p,center))
+    return lanes,holes,missing
+
+
+def _mouse_bite_overlap(board: Board, unit: Box, cells, p: PanelParams,
+                         bites: list[Point]) -> str:
+    """Check new postal holes against round source drills and swept slots.
+
+    Postal holes sit outside the verified rectangular unit (tangent to its
+    nominal edge). Only source drill envelopes reaching that edge can collide.
+    Index the generated holes, not every repeated drill on a dense panel.
+    Arc tessellation is expanded by its chord error, never shrunk.
+    """
+    if not bites:
+        return ""
+    try:
+        from shapely.geometry import Point as ShPoint, LineString, box as shbox
+        from shapely.strtree import STRtree
+    except ImportError:
+        return "缺少邮票孔与原始钻孔的几何校验组件，暂不导出"
+    tree = None
+    bite_points = []
+    l, bottom, r, top = unit
+    transforms = [cell_transform(unit, dx, dy, alt, p.alternate)
+                  for dx, dy, alt in cells]
+    for layer in board.layers:
+        if layer.kind != "钻孔":
+            continue
+        for obj in [*layer.flashes, *layer.draws]:
+            if obj.aperture.shape.upper() != "C" or obj.polarity != "D":
+                continue  # Unsupported drill geometry is rejected by the writer.
+            radius = obj.aperture.size_x / 2
+            if not isfinite(radius) or radius <= 0:
+                return f"{layer.name} 原始钻孔孔径无效，不能校验邮票孔"
+            if hasattr(obj, "start"):
+                pts = [obj.start, obj.end]
+                if obj.arc and obj.center is not None:
+                    pts = arc_points(obj.start, obj.end, obj.center, obj.clockwise)
+                    r0 = hypot(obj.start.x-obj.center.x,obj.start.y-obj.center.y)
+                    r1 = hypot(obj.end.x-obj.center.x,obj.end.y-obj.center.y)
+                    radius += max(r0,r1)*(1-cos(pi/180)) + abs(r0-r1)
+                    pts[0], pts[-1] = obj.start, obj.end
+            else:
+                pts = [obj.center]
+            if not all(isfinite(v) for pt in pts for v in (pt.x,pt.y)):
+                return f"{layer.name} 原始钻孔坐标无效，不能校验邮票孔"
+            bounds = Bounds.from_points(pts)
+            if (bounds.left-radius > l+EPS and bounds.right+radius < r-EPS
+                    and bounds.bottom-radius > bottom+EPS and bounds.top+radius < top-EPS):
+                continue
+            # No spatial index allocation for boards whose original drills
+            # all lie safely inside their unit, a common UI-preview case.
+            if tree is None:
+                bite_points = [ShPoint(b.x,b.y) for b in bites]
+                tree = STRtree(bite_points)
+            clearance = radius + p.mouse_bite_diameter/2 + EPS
+            for sx,sy,ox,oy in transforms:
+                coords = [(sx*pt.x+ox, sy*pt.y+oy) for pt in pts]
+                centerline = ShPoint(coords[0]) if len(coords)==1 else LineString(coords)
+                a,b,c,d = centerline.bounds
+                query = shbox(a-clearance,b-clearance,c+clearance,d+clearance)
+                if any(centerline.distance(bite_points[i]) <= clearance for i in tree.query(query)):
+                    return (f"邮票孔与原始钻孔/槽孔相碰：{layer.name}；"
+                            "请调整连接桥位置、孔数或孔径后再导出")
+    return ""
 
 
 def _check_connectivity(params: PanelParams, modes: tuple[str, str],
@@ -516,10 +758,48 @@ def _check_connectivity(params: PanelParams, modes: tuple[str, str],
     return all(root(i) == root(0) for i in range(cols*rows))
 
 
-def plan_panel(board: Board, params: PanelParams, profile: Profile | None = None) -> PanelPlan:
+COPPER_STACK_KINDS = frozenset({"顶层线路", "内层线路", "底层线路"})
+
+
+def copper_stack_error(layers: Iterable[Layer]) -> str:
+    """Reject incomplete/contradictory declared X2 physical copper stacks.
+
+    Legacy artwork may have no numbered attributes; keep its existing review
+    workflow. Never compact a known L8 to L4 or assign a guessed missing layer.
+    """
+    layers = list(layers)
+    copper = [layer for layer in layers if layer.kind in COPPER_STACK_KINDS]
+    numbered = [layer for layer in copper if layer.copper_level is not None]
+    if not numbered:
+        return ""
+    if len(numbered) != len(copper):
+        return "铜层物理层号部分缺失，不能推测叠层并导出拼板"
+    levels = [layer.copper_level for layer in numbered]
+    last = max(levels)
+    if (last < 2 or len(levels) != last or set(levels) != set(range(1, last + 1))
+            or len(set(levels)) != len(levels)):
+        return "铜层物理层号缺失或重复，不能重编号后导出拼板"
+    for layer in numbered:
+        expected = ("顶层线路" if layer.copper_level == 1 else
+                    "底层线路" if layer.copper_level == last else "内层线路")
+        if layer.kind != expected:
+            return "铜层物理层号与顶/底/内层角色冲突，不能导出拼板"
+    for layer in layers:
+        if (layer.kind == "钻孔" and layer.drill_depth == "through"
+                and layer.drill_span is not None
+                and layer.drill_span != (1, last)):
+            return "通孔声明跨度与已确认铜层叠序不符，不能导出拼板"
+    return ""
+
+
+def plan_panel(board: Board, params: PanelParams, profile: Profile | None = None,
+               *, preview_cache: dict | None = None) -> PanelPlan:
     p = params
     _validate_numbers(p)
     profile = profile or measure_profile(board)
+    if p.edge_picks:
+        from .panel_edge_bridge import validate_picks
+        validate_picks(p, profile)
     unit = _unit(profile, p)
     w, h = unit.width, unit.height
     mx, my = MODES[p.separation]
@@ -549,22 +829,28 @@ def plan_panel(board: Board, params: PanelParams, profile: Profile | None = None
         if ((p.cols > 1 and gx+w-profile.bounds.width < margin-EPS) or
                 (p.rows > 1 and gy+h-profile.bounds.height < margin-EPS)):
             blocked = f"外框含修复点或圆弧，X/Y 相邻单元的排布间距请至少留 {margin:.2f} mm"
-    if not blocked and p.alternate != "none" and any(
-        is_macro(f.aperture) for layer in board.layers for f in layer.flashes
-    ):
-        blocked = "自定义多边形光圈暂仅支持同方向阵列；请关闭交替旋转或镜像后导出"
+    if not blocked and p.alternate != "none" and not macro_alternate_supported(board,p.alternate):
+        blocked = "含未经验证的自定义光圈变换；请关闭交替旋转或镜像后导出"
+    if not blocked:
+        blocked = copper_stack_error(board.layers)
     resized = (abs(w-profile.bounds.width)>EPS or abs(h-profile.bounds.height)>EPS)
     if not blocked and p.separation != "none":
         if resized:
             blocked = "手动校正只改变排布范围，连接桥与 V 割不会随板框伸长；恢复实际板框尺寸再导出"
-        elif not profile.rectangular:
+        elif not profile.rectangular and not (p.contour_route and p.separation == "route"):
             blocked = ("异形单板按真实轮廓排布；尚未验证沿边刀路及连接桥，不生成矩形替代刀路。"
                        "可显式选“不分板”进行图层阵列复核")
+    if any(s in (0, p.cols if axis == "X" else p.rows) for axis,s,_,_ in p.manual_bridge_centers
+           ) and (profile.rectangular or not p.mouse_bite):
+        raise ValueError("工艺边手动桥仅适用异形邮票孔锣槽")
+    irregular_preview = (not profile.rectangular and not profile.export_block_reason
+                         and not resized and not copper_stack_error(board.layers)
+                         and p.separation == "route")
     plan_cuts = not blocked and p.separation != "none"
     if p.unit_width is not None or p.unit_height is not None:
         warnings.append("手动校正只改排布尺寸，不拉伸原图元")
     count = p.cols*p.rows
-    if count*p.groups*max(1, p.mouse_bite_count) > 150_000 and p.mouse_bite:
+    if count*max(p.groups, max((len(x[3]) for x in p.manual_bridge_centers),default=0))*max(1, p.mouse_bite_count) > 150_000 and p.mouse_bite:
         raise ValueError("邮票孔过多，请减小组数或阵列数量")
     cells = []
     for row in range(p.rows):
@@ -574,6 +860,26 @@ def plan_panel(board: Board, params: PanelParams, profile: Profile | None = None
             cells.append((l + col*px - unit.left, b + row*py - unit.bottom, alt))
 
     cuts, tabs, bites, tooling, marks, rails = [], [], [], [], [], []
+    lanes = []
+    preview_holes = []
+    overrides = {(axis,seam,idx): centers for axis,seam,idx,centers in p.manual_bridge_centers}
+    if irregular_preview and p.contour_route and not blocked:
+        from .panel_contour import contour_plan
+        try:
+            return contour_plan(board, p, profile, cells, (l,b,r,t), (px,py), overrides, preview_cache)
+        except ValueError as error:
+            # Keep editable straight-edge candidates, never partial CAM or scores.
+            blocked = str(error)
+            plan_cuts = False
+    if irregular_preview and board.object_count*count <= MAX_BUILD_OBJECTS:
+        lanes,preview_holes,missing = _irregular_bridge_preview(
+            profile,p,cells,(l,b,r,t),(px,py),(mx,my),overrides)
+        if preview_holes:
+            warnings.append(f"直边候选：{sum(len(x.centers) for x in lanes)} 组，仅供选位，不生成异形板刀路")
+            if collision := _mouse_bite_overlap(board,(unit.left,unit.bottom,unit.right,unit.top),cells,p,preview_holes):
+                warnings.append(collision)
+        if missing:
+            warnings.append(f"{missing} 组无足够共同直边，不能布置")
     sx, sy = [], []
     if plan_cuts:
         # Flush process edges are separated by scores, not a slot through the board.
@@ -584,13 +890,13 @@ def plan_panel(board: Board, params: PanelParams, profile: Profile | None = None
         if mx == "vcut":
             sx.append(x)
         elif mx == "route":
-            _routed_gap(p, True, x, gx, b, t, p.rows, h, py, cuts, bites, tabs)
+            _routed_gap(p, True, x, gx, b, t, p.rows, h, py, cuts, bites, tabs, seam=col, lanes=lanes, overrides=overrides)
     for row in range(1, p.rows if plan_cuts else 1):
         y = b + row*py - gy
         if my == "vcut":
             sy.append(y)
         elif my == "route":
-            _routed_gap(p, False, y, gy, l, r, p.cols, w, px, cuts, bites, tabs)
+            _routed_gap(p, False, y, gy, l, r, p.cols, w, px, cuts, bites, tabs, seam=row, lanes=lanes, overrides=overrides)
     cuts.extend((Point(x, bb), Point(x, tt), "vcut") for x in sx)
     cuts.extend((Point(ll, y), Point(rr, y), "vcut") for y in sy)
     edges = [(p.rail_bottom, False, (ll, bb, rr, b), b-rw/2),
@@ -606,10 +912,19 @@ def plan_panel(board: Board, params: PanelParams, profile: Profile | None = None
                            sy if vertical else sx, tooling, marks, nr == 2 and not rails,
                            bool(len(rails) % 2))
         rails.append(rect)
+    if p.feature_moves and plan_cuts and not blocked:
+        from .panel_features import apply_feature_moves, feature_notes
+        tooling, marks = apply_feature_moves(board,p,(unit.left,unit.bottom,unit.right,unit.top),cells,rails,tooling,marks,bites,cuts)
+        warnings.extend(feature_notes(p))
+    elif p.feature_moves and not blocked:
+        raise ValueError("当前方案不支持工艺边特征选位，请恢复自动位置")
     if p.separation == "none":
         warnings.append("仅图层阵列：不生成分板刀路、连接桥、定位孔或 Mark，不是可分板的 CAM 方案")
     elif plan_cuts and not _check_connectivity(p, (mx,my), tabs):
         blocked = "锣槽切开后有单元未连接，请加连接桥或工艺边；当前仅供预览"
+    if not blocked and board.object_count*count <= MAX_BUILD_OBJECTS:
+        blocked = _mouse_bite_overlap(board, (unit.left, unit.bottom, unit.right, unit.top),
+                                      cells, p, bites)
     if blocked and blocked not in warnings:
         warnings.append(blocked)
     if any(kind == "route" for _, _, kind in cuts) and not tabs:
@@ -634,4 +949,4 @@ def plan_panel(board: Board, params: PanelParams, profile: Profile | None = None
                      p.fiducial_diameter, tabs, (px,py), profile, warnings, p.alternate,
                      count*w*h/((rr-ll)*(tt-bb)), estimate, blocked, array_only,
                      fiducial_mask_diameter=(p.fiducial_diameter + p.fiducial_mask_opening
-                                             if marks else 0.0))
+                                             if marks else 0.0), bridge_lanes=lanes, preview_bridge_holes=preview_holes)

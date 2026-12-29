@@ -136,6 +136,56 @@ def test_dialog(review,tmp_path):
     assert d.findChild(QLabel,"emptyTitle").isVisible()
 
 
+def test_smt_dip_atomic_dialog(review):
+    from test_dfm_smt_dip_direct import fixture
+    app,w,show=review
+    d=show(fixture())
+    d.findChild(QPushButton,"dfmStart").click()
+    app.processEvents()
+    b=d.findChild(QPushButton,"dfmSmtDipDirect")
+    assert b.isVisible() and "符合 2" in b.text() and "待证据 1" in b.text()
+    with patch.object(dfm_ui.QMessageBox,"information") as show_result:
+        b.click()
+        assert show_result.call_count==1
+        msg=show_result.call_args.args[2]
+        assert "1.000000 mm" in msg and "本体" in msg and "不代表" in msg
+
+
+def test_ict_stencil_atomic_dialog(review):
+    from test_dfm_ict_direct import fixture as ict_fixture
+    from test_dfm_stencil_direct import fixture as stencil_fixture
+    app,w,show=review
+    sample=ict_fixture()
+    sample.layers.extend(stencil_fixture().layers)
+    d=show(sample)
+    d.findChild(QPushButton,"dfmStart").click();app.processEvents()
+    for name,needle in (("dfmIctDirect","露铜接触"),("dfmStencilDirect","最小A/P")):
+        b=d.findChild(QPushButton,name)
+        assert b.isVisible()
+        with patch.object(dfm_ui.QMessageBox,"information") as msg:
+            b.click()
+            assert needle in msg.call_args.args[2]
+
+
+def test_specialist_overview_does_not_change_parent_report(review,tmp_path):
+    from test_dfm_stencil_direct import fixture
+    app,w,show=review
+    d=show(fixture())
+    d.findChild(QPushButton,"dfmStart").click();app.processEvents()
+    t=d.findChild(QTableWidget,"dfmUnifiedResults");n=t.rowCount()
+    from clearcam.dfm_specialist_ui import SpecialistDialog
+    b=d.findChild(QPushButton,"dfmDirectGeometry")
+    assert b.isVisible() and "31 项" in b.text()
+    def verify(self):
+        assert len(self.entries)==31
+        assert {e.group for e in self.entries}=={"Gerber几何","Mark","密脚DIP","SMT/DIP净距","ICT测试点","钢网及CAD意图"}
+        assert t.rowCount()==n
+        return 0
+    with patch.object(SpecialistDialog,"exec",verify):
+        b.click()
+    assert t.rowCount()==n
+
+
 def test_empty(review):
     app,w,show=review
     d=show(Board())
@@ -152,3 +202,10 @@ def test_empty(review):
 def test_semantics(state,expected):
     assert bucket(("","",state,"","",""))==expected
     assert category("未来新项")=="other"
+
+def test_unresolved_cannot_hide_missing_and_risk():
+    from clearcam.dfm_review_style import unresolved
+    for state in ("风险候选","待补证据","已实测·待补证据","算法待实现/专项确认","未配置"):
+        assert unresolved(("","",state,"","未评审",""))
+    for state in ("规则判定符合","规则判定不符合","条件不适用"):
+        assert not unresolved(("","",state,"","未评审",""))

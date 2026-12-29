@@ -1,18 +1,17 @@
 [build-system]
-requires = ["setuptools>=77"]
+requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "clearcam"
 version = "1.5.0"
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
 description = "Local-first Gerber viewer and DFM workbench"
 requires-python = ">=3.10"
-dependencies = ["PySide6>=6.7,<7", "openpyxl>=3.1,<4", "shapely>=2.0,<3"]
+dependencies = ["PySide6>=6.7,<7", "openpyxl>=3.1,<4", "shapely>=2.1,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+direct = ["cadquery-ocp-novtk==8.0.1.2.0"]
 
 [project.scripts]
 clearcam = "clearcam.app:main"
@@ -24,11 +23,10 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-clearcam = ["help.html", "dfm.json"]
+"clearcam._sop" = ["modeling/*.json", "modeling/*.md"]
+clearcam = ["help.html", "dfm.json", "assets/wavecam_3d.html"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
-
-
 

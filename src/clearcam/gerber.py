@@ -8,7 +8,7 @@ from math import atan2, degrees, hypot, isfinite
 import re
 
 from .file_function import apply_file_function
-from .model import Aperture, Board, Draw, Flash, Layer, Point, Region
+from .model import Aperture, Board, Component, Draw, Flash, Layer, Point, Region
 
 
 COMMAND_RE = re.compile(r"([A-Z])(-?\d+(?:\.\d+)?)")
@@ -58,6 +58,11 @@ class GerberParser:
         self.aperture: Aperture | None = None
         self.aperture_required = False
         self.pad_function = ""
+        self.pin_ref = ""
+        self.pin_number = ""
+        self.component_ref = ""
+        self.x3_attributes: dict[str, str] = {}
+        self.net_names = ()
         self.apertures: dict[int, Aperture] = {}
         self.polarity = "D"
         self.single_quadrant = False
@@ -87,6 +92,13 @@ class GerberParser:
                 self._extended(block)
                 divisor = 10 ** self.decimal_digits
                 continue
+            if block.startswith("G04"):
+                # Standard comment attributes are data only. Recognize the
+                # exact syntax and existing TA/TO/TD scope; never execute
+                # geometry or arbitrary G04 text as an extended command.
+                at=re.fullmatch(r"G04[ \t]*#@![ \t]*((?:TA\.AperFunction|TO\.(?:P|C|N|CFtp|CVal|CMnt|CRot)),[^*%\r\n]+|TO\.P|TD(?:\.(?:AperFunction|P|C|N|CFtp|CVal|CMnt|CRot))?)",block,re.I)
+                if at:self._extended("%"+at[1]+"%")
+                continue
             if (block[0] in "XY" and self.absolute and self.leading_zeroes_omitted
                     and self.interpolation == 1 and not self.in_region and self.sr is None and self.aperture is not None):
                 m = linear(block)
@@ -102,7 +114,7 @@ class GerberParser:
                     elif mode == "3":
                         self.operation = 3
                         prior_point = Point(x, y)
-                        layer.flashes.append(Flash(prior_point, self.aperture, self.polarity))
+                        layer.flashes.append(self._flash(prior_point))
                     else:
                         self.operation = 1
                         if x0 != x or y0 != y:
@@ -113,7 +125,7 @@ class GerberParser:
                         elif not self.aperture.is_round:
                             if prior_point is None:
                                 prior_point = Point(x, y)
-                            layer.flashes.append(Flash(prior_point, self.aperture, self.polarity))
+                            layer.flashes.append(self._flash(prior_point))
                     continue
             if block.startswith("G54D"):
                 m = select(block)
@@ -170,8 +182,46 @@ class GerberParser:
             self.macros[name.upper()] = content
         elif upper.startswith("TA.APERFUNCTION,"):
             self.pad_function = upper.split(",")[1].strip()
-        elif upper in ("TD", "TD.APERFUNCTION"):
-            self.pad_function = ""
+        elif upper=="TO.P" or upper.startswith("TO.P,"):
+            fields=body.split(",")
+            self.pin_ref=self.pin_number=""
+            if len(fields) in (3,4) and all(self._valid_attribute(v) for v in fields[1:3]):
+                self.pin_ref,self.pin_number=fields[1:3]
+            elif upper=="TO.P":
+                self.layer.warnings.append("X2 invalid pin identity")
+        elif upper.startswith("TO.C,"):
+            fields=body.split(",")
+            ref=fields[1] if len(fields)==2 and self._valid_attribute(fields[1]) else "?"
+            if ref!=self.component_ref:
+                # A newly encountered identity cannot inherit an earlier part's
+                # physical metadata if the exporter omits it.
+                self.x3_attributes.clear()
+            self.component_ref=ref
+        elif upper.startswith(("TO.CFTP,", "TO.CVAL,", "TO.CMNT,", "TO.CROT,")):
+            key,_,value=body.partition(",")
+            key=key.upper()[3:]
+            if self.layer.file_function[:1]==("component",):
+                decoded=self._x3_text(value)
+                if decoded is not None:self.x3_attributes[key]=decoded
+                else:self.x3_attributes.pop(key,None)
+        elif upper.startswith("TO.N,"):
+            fields=body.split(",")[1:]
+            self.net_names=tuple(fields) if fields and len(fields)<=64 and all(self._valid_attribute(v) for v in fields) else ()
+        elif upper=="TD":
+            self.pad_function=self.pin_ref=self.pin_number=self.component_ref=""
+            self.x3_attributes.clear()
+            self.net_names=()
+        elif upper=="TD.APERFUNCTION":
+            self.pad_function=""
+        elif upper=="TD.P":
+            self.pin_ref=self.pin_number=""
+        elif upper=="TD.C":
+            self.component_ref=""
+            self.x3_attributes.clear()
+        elif upper in {"TD.CFTP","TD.CVAL","TD.CMNT","TD.CROT"}:
+            self.x3_attributes.pop(upper[3:],None)
+        elif upper=="TD.N":
+            self.net_names=()
         elif upper.startswith("AD"):
             match = APERTURE_RE.match(block)
             if not match:
@@ -181,9 +231,9 @@ class GerberParser:
             # Aperture sizes follow the MO unit: %ADD10C,0.001* under MOIN means
             # 0.001 inch = 0.0254 mm. Convert immediately so every consumer works
             # in millimetres only.
-            parameters = tuple(float(v) * self.scale
-                                for v in (match[3] or "").split("X") if v)
-            self.apertures[code] = self._make_aperture(code, shape, parameters)
+            raw_parameters = tuple(float(v) for v in (match[3] or "").split("X") if v)
+            parameters = tuple(v * self.scale for v in raw_parameters)
+            self.apertures[code] = self._make_aperture(code, shape, parameters, raw_parameters)
             if self.pad_function:
                 self.apertures[code] = replace(self.apertures[code], pad_function=self.pad_function)
             if self.aperture is None:
@@ -219,8 +269,22 @@ class GerberParser:
         else:
             self.layer.warnings.append(f"暂不支持的扩展命令：{body[:80]}")
 
-    def _make_aperture(self, code: int, shape: str, parameters: tuple[float, ...]) -> Aperture:
+    def _make_aperture(self, code: int, shape: str, parameters: tuple[float, ...],raw_parameters=()) -> Aperture:
         upper = shape.upper()
+        if upper not in {"C","R","O","P"}:
+            from .gerber_macro import positive_macro
+            # Preserve the existing exact rotated rectangle specialization.
+            if not raw_parameters:
+                rect=self._constant_macro_rectangle(code,upper)
+                if rect is not None:return rect
+            from .parameter_macro import certify_parameter_macro
+            certified=certify_parameter_macro(self.macros.get(upper,""),parameters,self.scale)
+            if certified:
+                records,geometry,radius=certified
+                return Aperture(code,"MACRO",2*radius,macro_name=shape,macro_parameters=parameters,
+                                macro_geometry=geometry,keepout_radius=radius,macro_records=records)
+            explicit=positive_macro(code,upper,self.macros.get(upper,""),raw_parameters,self.scale)
+            if explicit is not None:return explicit
         if upper not in {"C","R","O","P"} and not parameters:
             rect = self._constant_macro_rectangle(code, upper)
             if rect is not None:
@@ -241,8 +305,18 @@ class GerberParser:
             return Aperture(code, upper, parameters[0], polygon_vertices=int(parameters[1]) if len(parameters) > 1 else 3,
                             rotation=parameters[2] if len(parameters) > 2 else 0,
                             hole=parameters[3] if len(parameters) > 3 else 0)
+        from .panel_keepout import macro_radius
+        from .parameter_macro import certify_parameter_macro
+        definition=self.macros.get(upper,"")
+        certified=certify_parameter_macro(definition,parameters,self.scale)
+        if certified:
+            records,geometry,radius=certified
+            return Aperture(code,"MACRO",2*radius,macro_name=shape,macro_parameters=parameters,
+                            macro_geometry=geometry,keepout_radius=radius,macro_records=records)
+        self.layer.warnings.append(f"D{code} 参数宏光圈 {shape} 未完整解析，按占位预览")
         return Aperture(code, "MACRO", parameters[0] if parameters else 0.01,
-                        macro_name=shape, macro_parameters=parameters)
+                        macro_name=shape, macro_parameters=parameters,
+                        keepout_radius=macro_radius(definition, parameters, self.scale))
 
     def _constant_positive_macro(self, code, name):
         """Exact union of constant positive outline, centre-line and circle primitives."""
@@ -366,12 +440,12 @@ class GerberParser:
                 if self.aperture is None:
                     self.layer.warnings.append(f"未选择光圈，跳过：{body[:60]}")
                 else:
-                    self._add_flash(Flash(Point(self.x, self.y), self.aperture, self.polarity))
+                    self._add_flash(self._flash(Point(self.x, self.y)))
             elif operation_set and not self.in_region and self.operation == 1 and self.aperture is not None \
                     and not self.aperture.is_round:
                 # bare D01 at the current point: prints the aperture itself when
                 # the pen is rectangular / polygonal (nothing with a round pen)
-                self._add_flash(Flash(Point(self.x, self.y), self.aperture, self.polarity))
+                self._add_flash(self._flash(Point(self.x, self.y)))
             return
         if self.aperture is None:
             # Aperture is mandatory for D01/D03, but not for moving to a region's start.
@@ -399,7 +473,7 @@ class GerberParser:
             else:
                 self.contour.append(end)
         elif self.operation == 3:
-            self._add_flash(Flash(end, self.aperture, self.polarity))
+            self._add_flash(self._flash(end))
         elif self.operation in {1, 2}:
             if self.operation == 1 and (start != end or full_circle):
                 self._add_draw(Draw(start, end, self.aperture, arc, clockwise,
@@ -407,7 +481,7 @@ class GerberParser:
             elif self.operation == 1 and start == end and not self.aperture.is_round:
                 # A zero-length draw prints nothing with a round pen but paints
                 # the aperture itself when the pen is rectangular / polygonal.
-                self._add_flash(Flash(end, self.aperture, self.polarity))
+                self._add_flash(self._flash(end))
         self.x, self.y = x, y
 
     def _arc_points(self, start: Point, end: Point, i: float, j: float,
@@ -457,6 +531,60 @@ class GerberParser:
                 self.layer.draws.append(replace(draw, start=shift(draw.start), end=shift(draw.end),
                                                 center=shift(draw.center) if draw.center else None))
 
+    @staticmethod
+    def _valid_attribute(value):
+        # Keep simple exact attribute values. Unsupported escaped or malformed
+        # field content must not create a guessed pin identity.
+        return bool(value and len(value)<=256 and value==value.strip()
+                    and value.isprintable() and "\\" not in value)
+
+    @staticmethod
+    def _x3_text(value):
+        # Decode only defined Unicode escapes in textual metadata; commas in
+        # actual parameter values arrive escaped. Invalid text stays unknown.
+        if len(value)>1024 or "," in value:return None
+        try:
+            value=re.sub(r"\\u([0-9a-fA-F]{4})",lambda m:chr(int(m[1],16)),value)
+        except (ValueError,OverflowError):
+            return None
+        return value if len(value)<=256 and value.isprintable() and "\\" not in value else None
+
+    def _capture_x3_component(self,point):
+        role=self.layer.file_function
+        if (len(role)!=3 or role[0]!="component" or role[2] not in {"top","bot"}
+                or not re.fullmatch(r"l[1-9][0-9]{0,3}",role[1])
+                or self.aperture.pad_function!="COMPONENTMAIN"
+                or self.operation!=3 or self.polarity!="D" or self.sr is not None
+                or not self.absolute or self.layer.file_polarity in {"negative","unknown"}
+                or self.component_ref in {"","?"} or not all(isfinite(x) for x in (point.x,point.y))):
+            return
+        attr=self.x3_attributes
+        try:
+            angle=float(attr.get("CROT",""))
+            known=isfinite(angle)
+        except ValueError:
+            angle,known=0.,False
+        if not known:angle=0.
+        # Rotation is retained as declared, never a verified body orientation.
+        # Unknown rotation remains marked; zero is only a display placeholder.
+        self.layer.x3_components.append(Component(
+            refdes=self.component_ref,x=point.x,y=point.y,rotation=angle%360,
+            side="top" if role[2]=="top" else "bottom",comment=attr.get("CVAL",""),
+            placement_source="gerber-x3:"+self.layer.name,rotation_known=known,
+            footprint=attr.get("CFTP",""),mount_type=attr.get("CMNT","")))
+
+    def _flash(self, point):
+        if self.layer.file_function[:1]==("component",):
+            self._capture_x3_component(point)
+        ref=self.pin_ref
+        pin=self.pin_number
+        if self.component_ref and self.component_ref!=ref:
+            ref=pin=""
+        if self.sr is not None or self.polarity!="D":
+            ref=pin=""
+        return Flash(point,self.aperture,self.polarity,ref,pin,
+                     self.net_names if self.polarity=="D" and self.sr is None else ())
+
     def _add_flash(self, flash: Flash) -> None:
         assert self.layer is not None
         if self.sr is None:
@@ -495,6 +623,13 @@ def classify_layer(name: str) -> str:
         return "钻孔"
     if suffix in {".gko", ".gm1", ".gml", ".outline"} or "profile" in lower or "outline" in lower:
         return "板框"
+    mapping = {
+        ".gtl": "顶层线路", ".gbl": "底层线路", ".g1": "内层线路", ".g2": "内层线路",
+        ".g3": "内层线路", ".g4": "内层线路", ".gts": "顶层阻焊", ".gbs": "底层阻焊",
+        ".gto": "顶层丝印", ".gbo": "底层丝印", ".gtp": "顶层钢网", ".gbp": "底层钢网",
+    }
+    if suffix in mapping:
+        return mapping[suffix]
     if "copper" in lower or "signal" in lower:
         if any(word in lower for word in ("bot", "bottom", "_b")):
             return "底层线路"
@@ -504,13 +639,6 @@ def classify_layer(name: str) -> str:
                 r"(?:copper[_-]?signal|copper|signal|mid[_-]?layer|layer)[_-]?(\d+)$", stem):
             return "内层线路"
         return "顶层线路"
-    mapping = {
-        ".gtl": "顶层线路", ".gbl": "底层线路", ".g1": "内层线路", ".g2": "内层线路",
-        ".g3": "内层线路", ".g4": "内层线路", ".gts": "顶层阻焊", ".gbs": "底层阻焊",
-        ".gto": "顶层丝印", ".gbo": "底层丝印", ".gtp": "顶层钢网", ".gbp": "底层钢网",
-    }
-    if suffix in mapping:
-        return mapping[suffix]
     if any(word in lower for word in ("solder", "mask")):
         return "底层阻焊" if any(word in lower for word in ("bot", "bottom")) else "顶层阻焊"
     if any(word in lower for word in ("legend", "silk")):
@@ -525,4 +653,28 @@ def classify_layer(name: str) -> str:
 def parse_gerber(path: str | Path) -> Layer:
     source = Path(path)
     text = source.read_text(encoding="utf-8-sig", errors="replace")
-    return GerberParser().parse(text, source.name, source)
+    parser=GerberParser()
+    layer=parser.parse(text,source.name,source)
+    # A genuinely empty positive paste or legend film is not an unreadable
+    # copper/drill layer. Require a closed, strict header-only file with
+    # explicit source layer identity; never infer absence from a filename.
+    if (not layer.object_count and not layer.warnings and not layer.negative
+            and len(layer.file_function)==2
+            and layer.file_function[0] in ("paste","legend")
+            and layer.file_function[1] in ("top","bot","bottom")
+            and layer.file_polarity=="positive"):
+        blocks=list(parser._blocks(text))
+        fs=mo=end=0; safe=bool(blocks and blocks[-1]=="M02")
+        for b in blocks:
+            if b.startswith("G04"):
+                if "#@!" in b and not re.fullmatch(r"G04[ \t]*#@![ \t]*TF\.(?:SameCoordinates|[A-Za-z0-9]+,[^*%\r\n]+)",b):safe=False
+                continue
+            if re.fullmatch(r"%TF\.[A-Za-z0-9]+,[^*%\r\n]+%",b):continue
+            if re.fullmatch(r"%FSLAX[1-6][1-7]Y[1-6][1-7]%",b):fs+=1
+            elif b in ("%MOMM%","%MOIN%"):mo+=1
+            elif b=="M02":end+=1
+            elif b not in ("G01","G75","%LPD%"):safe=False
+        declared=bool(safe and fs==mo==end==1)
+        layer.explicit_empty_paste=declared and layer.file_function[0]=="paste"
+        layer.explicit_empty_legend=declared and layer.file_function[0]=="legend"
+    return layer

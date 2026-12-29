@@ -94,6 +94,15 @@ def _normalize_repeated_vertical_slots(lines):
 def parse_excellon_text(text: str, name: str = "Excellon", source: Path | None = None) -> Layer:
     layer = Layer(name=name, kind="钻孔", source=source)
     apply_file_function(layer, text)
+    # Explicit vendor/our writer plating comments apply even when the
+    # original physical hole span is not known. Never infer a span from it.
+    plating = {v.upper() == "PLATED" for v in re.findall(
+        r"(?im)^\s*;TYPE\s*=\s*(PLATED|NON_PLATED)\s*$",text)}
+    if len(plating)>1 or (plating and layer.drill_plated is not None and layer.drill_plated not in plating):
+        layer.warnings.append("钻孔 TYPE 镀层声明冲突，不能确认 PTH/NPTH")
+        layer.drill_plated = None
+    elif plating:
+        layer.drill_plated = plating.pop()
     metric = True
     decimal_format = False
     leading_zeroes = True
@@ -259,6 +268,8 @@ def parse_excellon_text(text: str, name: str = "Excellon", source: Path | None =
             current_tool = tools.get(int(re.match(r"T(\d+)", upper)[1]))
             continue
         layer.warnings.append(f"第 {line_number} 行暂不识别：{line[:60]}")
+    from .native_drill import apply_native_drill
+    apply_native_drill(layer,text)
     return layer
 
 

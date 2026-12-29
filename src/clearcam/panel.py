@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from statistics import median
+from pathlib import Path
 
 from .model import Board, Bounds, Layer
 
@@ -96,7 +97,18 @@ def _cluster(values: list[float], tolerance: float = 0.1) -> list[float]:
 
 def detect_panel(board: Board) -> PanelInfo | None:
     """Detect a repeated sub-board grid; None for single boards / no outline."""
-    for layer in board.layers:
+    # A WaveCAM export has an explicit manufacturing perimeter and a separate
+    # unit outline reference. Do not mistake the compensated frame's repeated
+    # notches, routing loops, or rail outline for unit pitch.
+    generated=any(Path(l.name).stem.lower()=="panel_outline" for l in board.layers)
+    candidates=board.layers
+    if generated:
+        explicit=[l for l in board.layers if l.file_function==("other","unitoutlinereference")]
+        if explicit:
+            candidates=explicit
+        else:
+            candidates=[l for l in board.layers if l.kind=="板框" and Path(l.name).stem.lower()!="panel_outline"]
+    for layer in candidates:
         if layer.kind not in {"板框", "其他"}:
             continue
         loops = _closed_loops(layer)

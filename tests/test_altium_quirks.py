@@ -1,4 +1,10 @@
-"""Synthetic regression tests for common Altium/CAMtastic export variants."""
+"""Regression tests for Altium / CAMtastic export quirks.
+
+These all come from a real panel export
+(dyguanyf_ZTDP26032_..._V1.1) whose render looked badly incomplete until the
+parser handled the four forms below.  Every case is something that silently
+produced *missing* geometry rather than an error, so each one gets a guard.
+"""
 
 from pathlib import Path
 
@@ -73,10 +79,10 @@ M30
 
 def test_inner_copper_named_with_trailing_index():
     """CAMtastic panel exports name inner layers Copper_Signal_1/2, not MidLayer."""
-    assert classify_layer("DEMO-BOARD_3P_PNL_Copper_Signal_1.gbr") == "内层线路"
-    assert classify_layer("DEMO-BOARD_3P_PNL_Copper_Signal_2.gbr") == "内层线路"
-    assert classify_layer("DEMO-BOARD_3P_PNL_Copper_Signal_Top.gbr") == "顶层线路"
-    assert classify_layer("DEMO-BOARD_3P_PNL_Copper_Signal_Bot.gbr") == "底层线路"
+    assert classify_layer("8599B1663-NB2-80ZT_3P_PNL_Copper_Signal_1.gbr") == "内层线路"
+    assert classify_layer("8599B1663-NB2-80ZT_3P_PNL_Copper_Signal_2.gbr") == "内层线路"
+    assert classify_layer("8599B1663-NB2-80ZT_3P_PNL_Copper_Signal_Top.gbr") == "顶层线路"
+    assert classify_layer("8599B1663-NB2-80ZT_3P_PNL_Copper_Signal_Bot.gbr") == "底层线路"
 
 
 def test_txt_drill_is_sniffed_by_content(tmp_path: Path):

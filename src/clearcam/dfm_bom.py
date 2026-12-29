@@ -12,13 +12,16 @@ MAX_FILE = 8 * 1024 * 1024
 MAX_ROWS = 10000
 MAX_REFS = 50000
 MAX_COLS = 128
-REF = re.compile(r"[A-Z]{1,12}[0-9]{1,10}(?:[._-][A-Z0-9]{1,12})?")
+REF = re.compile(r"[A-Z]{1,12}[0-9]{1,10}[A-Z]{0,8}(?:[._-][A-Z0-9]{1,12})?")
 RANGE = re.compile(r"([A-Z]{1,12})([0-9]{1,8})\s*[-–~至]\s*(?:([A-Z]{1,12}))?([0-9]{1,8})")
 
 def _header(value):
     return re.sub(r"[^\w\u3400-\u9fff]|_", "", unicodedata.normalize("NFKC", str("" if value is None else value)).casefold())
 
 ALIASES = {k: {_header(x) for x in v} for k,v in {
+    "material": ("物料编码","物料编号","物料号","料号","SAP编码","SAP物料号","Material Code","Material Number","Item Code"),
+    "mpn": ("MPN","Manufacturer Part Number","Manufacturer Part","制造商料号","厂家料号","厂商料号"),
+    "sku": ("LCSC","LCSC Part #","LCSC Part Number"),
     "refs": ("位号","元件位号","PCB位号","位置号","器件位号","参考标识","设计位号","贴装位号","Ref","Refs","RefDes",
              "Designator","Designators","Reference","References","Reference Designator","Reference Designators"),
     "qty": ("数量","Qty","Quantity","用量","单板用量","单板数量","每板用量","BOM数量","QTY per PCB","Qty/Board"),
@@ -42,6 +45,10 @@ class BomResult:
     notes: tuple
     # Local only. The quantity check's default "normal" is not placement evidence.
     index: dict[str, tuple[str, tuple[int, ...]]] = field(default_factory=dict, repr=False)
+    materials: dict[str, str] = field(default_factory=dict, repr=False)
+    duplicate_refs: frozenset[str] = field(default_factory=frozenset, repr=False)
+    mpns: dict[str, str] = field(default_factory=dict, repr=False)
+    skus: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 def _columns(line):
@@ -102,6 +109,9 @@ def _validate(lines, header, cols):
     findings=[]
     total=0
     omitted=0
+    codes={}
+    mpns={}
+    skus={}
     def issue(status, row, detail):
         nonlocal omitted
         if len(findings)<250:
@@ -133,6 +143,16 @@ def _validate(lines, header, cols):
         else:
             kind="dnp" if off else "normal"
         expected = kind if off or on else "unknown"
+        raw_code=val(line,"material")
+        if type(raw_code) is int: raw_code=str(raw_code)
+        code=str(raw_code).strip() if isinstance(raw_code,str) else ""
+        if len(code)>80 or not code.isprintable():code=""
+        codes[number]=code
+        for key, dest in (("mpn",mpns),("sku",skus)):
+            if key in idx:
+                value=val(line,key)
+                value=str(value).strip() if value is not None else ""
+                dest[number]=value if len(value)<=256 and value.isprintable() else ""
         for ref in refs:
             occurrences[ref].append((number, kind, expected))
         q=val(line,"qty")
@@ -165,12 +185,16 @@ def _validate(lines, header, cols):
         notes.append("未识别不装/装配状态列，不能验证 DNP 标记。")
     if omitted:
         notes.append(f"明细仅列前 250 条，另有 {omitted} 条待复核。")
-    return BomResult(counts["lines"],counts["normal"],counts["dnp"],tuple(findings),tuple(notes),index)
+    materials={ref:codes[rows[0]] for ref,(_,rows) in index.items() if len(rows)==1 and len(occurrences[ref])==1 and codes.get(rows[0])}
+    def metadata(values):
+        return {ref: values[rows[0]] for ref,(_,rows) in index.items() if len(rows)==1 and len(occurrences[ref])==1 and rows[0] in values}
+    return BomResult(counts["lines"],counts["normal"],counts["dnp"],tuple(findings),tuple(notes),index,materials,
+                     frozenset(ref for ref,items in occurrences.items() if len(items)>1),metadata(mpns),metadata(skus))
 
 
 def _csv_rows(path):
     raw=path.read_bytes()
-    for encoding in ("utf-16","utf-8-sig","gb18030") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8-sig","gb18030"):
+    for encoding in ("utf-16","utf-8-sig","gb18030") if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else ("utf-8-sig","gb18030","cp1252"):
         try:
             text=raw.decode(encoding)
             break

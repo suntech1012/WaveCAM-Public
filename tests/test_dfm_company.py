@@ -9,8 +9,8 @@ from clearcam.dfm_company_ui import CompanyDialog, write_review
 from clearcam.model import Aperture, Board, Draw, Flash, Layer, Point
 
 def catalog():
-    return {"schema":1,"source":"Fixture","thresholds":{"silk":.09,"dip_low":1.7,"dip_high":2.1,"thin_vcut":.9,
-             "hole_by_thickness":{"1.6":.28,"1.0":.22},"al_width_by_copper":{"1.0":.14}},
+    return {"schema":1,"source":"Fixture","thresholds":{"silk":.075,"dip_low":2.5,"dip_high":3.0,"thin_vcut":1.0,
+             "hole_by_thickness":{"1.6":.3,"1.0":.2},"al_width_by_copper":{"1.0":.1524}},
             "rules":[dict(id=k,page=10,title=k,scope="fixture",evidence="fixture evidence",check=k)
                      for k in ("silk","dip_smt","via_min","al_width","thin_vcut")]}
 
@@ -35,7 +35,11 @@ def board():
 def test_defaults_pending_and_facts_enable_scoped_findings():
     b=board(); default=fg(b)
     assert all(default[k].status=="待补证据" for k in ("dip_smt","via_min","al_width","thin_vcut"))
-    assert default["silk"].status=="风险候选" and default["silk"].xy==(2,2)
+    assert default["silk"].status=="风险候选"
+    # Locate the intersection/nearest collision on copper and ink,
+    # rather than the historical pad center (which is outside the ink).
+    x,y=default["silk"].xy
+    assert 1.7-1e-8<=x<=2.3+1e-8 and 1.8-1e-8<=y<=1.88+1e-8
     data=fg(b,Facts("铝基板","1.0","1.6",True,"V 割","底层"))
     assert "0.250" in data["via_min"].note and data["via_min"].status=="风险候选"
     assert "1.200 mm" in data["dip_smt"].note and data["dip_smt"].xy==(2.,0.)
@@ -57,10 +61,10 @@ def test_csv_and_profile_validation(tmp_path):
     write_review(result,review(board(),data,Facts()),{"silk":("人工确认不符合","=LOCAL()")})
     with result.open(encoding="utf-8-sig") as stream: rows=list(csv.reader(stream))
     assert len(rows)==len(data["rules"])+1 and rows[1][-2:]==["人工确认不符合","'=LOCAL()"]
-    data["rules"][0].update(id="T97.06",title="丝印与焊盘（表97）",evidence="铜层；合并参考 §4.4.1")
+    data["rules"][0].update(id="T21.02",title="丝印与焊盘（表21）",evidence="铜层；合并参考 §4.4.1")
     write_review(result,review(board(),data,Facts()),{})
     raw=result.read_text(encoding="utf-8-sig")
-    assert all(label not in raw for label in ("表97","T97.06","§4.4.1","Fixture","PDF页","规则来源"))
+    assert all(label not in raw for label in ("表21","T21.02","§4.4.1","Fixture","PDF页","规则来源"))
     data["rules"].append(data["rules"][0]); p.write_text(json.dumps(data),encoding="utf-8")
     with pytest.raises(ValueError): load_catalog(p)
 
@@ -169,3 +173,12 @@ def test_all_sources_share_one_visible_table(monkeypatch, tmp_path):
         assert table.rowCount()==5
     finally:
         d.reject();window.close()
+
+def test_finished_via_threshold_closes_only_verified_dedicated_layer():
+ b=board()
+ f=Facts(thickness_mm="1.0",drill_role_confirmed=True)
+ r=fg(b,f)["via_min"]
+ assert r.status=="规则判定符合" and r.measured=="0.250 mm" and r.limit=="≥0.2 mm"
+ assert fg(b,Facts(thickness_mm="1.0"))["via_min"].status=="待补证据"
+ b.layers[3].drill_plated=None
+ assert fg(b,f)["via_min"].status=="待补证据"
