@@ -70,6 +70,9 @@ class Aperture:
     keepout_radius: float | None = None
     # Certified original millimetre parameter macro records, not placeholders.
     macro_records: tuple[str, ...] = ()
+    # Display-only ordered macro primitives. Kept apart from certified positive
+    # macro_geometry so DFM, panel writer and model matching cannot trust them.
+    macro_preview: tuple[tuple, ...] = ()
 
     @property
     def size_y_or_x(self) -> float:

@@ -41,6 +41,16 @@ def point_path(points: list[Point] | tuple[Point, ...]) -> QPainterPath:
     return path
 
 
+def _aperture_boolean(a: QPainterPath, b: QPainterPath, *, subtract: bool = False) -> QPainterPath:
+    """Qt flattens curves during boolean clipping. Do so in enlarged local
+    coordinates, not at sub-millimetre pad size (which facets small thermals).
+    """
+    scale = QTransform().scale(1024.0, 1024.0)
+    inverse = QTransform().scale(1/1024.0, 1/1024.0)
+    aa, bb = scale.map(a), scale.map(b)
+    return inverse.map(aa.subtracted(bb) if subtract else aa.united(bb))
+
+
 def aperture_path(aperture: Aperture) -> QPainterPath:
     """Aperture at the origin, before rotation/translation."""
     shape = aperture.shape.upper()
@@ -51,26 +61,38 @@ def aperture_path(aperture: Aperture) -> QPainterPath:
     elif shape in {"R", "RECT"}:
         path.addRect(QRectF(-x / 2, -y / 2, x, y))
     elif shape in {"O", "OBROUND"}:
-        if abs(x - y) < 1e-9:
-            path.addEllipse(QPointF(0, 0), x / 2, y / 2)
-        elif x > y:
-            radius = y / 2
-            half = (x - y) / 2
-            path.moveTo(-half, -radius)
-            path.lineTo(half, -radius)
-            path.arcTo(QRectF(half - radius, -radius, y, y), 90, -180)
-            path.lineTo(-half, radius)
-            path.arcTo(QRectF(-half - radius, -radius, y, y), -90, -180)
-            path.closeSubpath()
-        else:
-            radius = x / 2
-            half = (y - x) / 2
-            path.moveTo(-radius, -half)
-            path.lineTo(-radius, half)
-            path.arcTo(QRectF(-radius, half - radius, x, x), 180, -180)
-            path.lineTo(radius, -half)
-            path.arcTo(QRectF(-radius, -half - radius, x, x), 0, -180)
-            path.closeSubpath()
+        # A Gerber obround is the Minkowski sum of its axial centre segment
+        # and a disk. The absolute rounded-rectangle radius works for both
+        # orientations; hand-coded vertical half arcs previously bent inward.
+        radius = min(x, y) / 2
+        if radius > 0:
+            path.addRoundedRect(QRectF(-x / 2, -y / 2, x, y), radius, radius,
+                                Qt.SizeMode.AbsoluteSize)
+    elif aperture.macro_preview:
+        # Internal clear primitives subtract only from their own macro aperture.
+        # The resulting filled path is then placed with the flash's layer polarity.
+        for exposure, atom in aperture.macro_preview:
+            pp=QPainterPath()
+            if atom[0]=="T":
+                _,outer,inner,gap,cx,cy,rot=atom
+                pp.addEllipse(QPointF(cx,cy),outer/2,outer/2)
+                hole=QPainterPath();hole.addEllipse(QPointF(cx,cy),inner/2,inner/2)
+                pp=_aperture_boolean(pp,hole,subtract=True)
+                if gap>0:
+                    cuts=QPainterPath();cuts.addRect(QRectF(cx-outer,cy-gap/2,outer*2,gap))
+                    vertical=QPainterPath();vertical.addRect(QRectF(cx-gap/2,cy-outer,gap,outer*2))
+                    pp=_aperture_boolean(pp,cuts.united(vertical),subtract=True)
+            elif atom[0]=="P":
+                _,points,rot=atom
+                pp.addPolygon(QPolygonF([QPointF(a,b) for a,b in points]));pp.closeSubpath()
+            elif atom[0]=="R":
+                _,width,height,cx,cy,rot=atom
+                pp.addRect(QRectF(cx-width/2,cy-height/2,width,height))
+            else:
+                _,diam,cx,cy,rot=atom
+                pp.addEllipse(QPointF(cx,cy),diam/2,diam/2)
+            if rot:pp=QTransform().rotate(rot).map(pp)
+            path=_aperture_boolean(path,pp,subtract=not exposure)
     elif aperture.macro_geometry:
         for atom in aperture.macro_geometry:
             pp=QPainterPath()
@@ -86,12 +108,13 @@ def aperture_path(aperture: Aperture) -> QPainterPath:
                 pp.addEllipse(QPointF(cx,cy),diam/2,diam/2)
             if rot:
                 pp=QTransform().rotate(rot).map(pp)
-            path=path.united(pp)
+            path=_aperture_boolean(path,pp)
     elif shape == "P":
         vertices = max(3, aperture.polygon_vertices)
-        rotation = (aperture.rotation + 90) * pi / 180
-        polygon = QPolygonF([QPointF(x / 2 * cos(rotation + i * 2 * pi / vertices),
-                                    x / 2 * sin(rotation + i * 2 * pi / vertices))
+        # Standard Gerber has a vertex on +X at zero rotation. The caller
+        # places/rotates this origin-centred template exactly once.
+        polygon = QPolygonF([QPointF(x / 2 * cos(i * 2 * pi / vertices),
+                                    x / 2 * sin(i * 2 * pi / vertices))
                              for i in range(vertices)])
         path.addPolygon(polygon)
         path.closeSubpath()
@@ -102,7 +125,7 @@ def aperture_path(aperture: Aperture) -> QPainterPath:
     if aperture.hole > 0:
         hole = QPainterPath()
         hole.addEllipse(QPointF(0, 0), aperture.hole / 2, aperture.hole / 2)
-        path = path.subtracted(hole)
+        path = _aperture_boolean(path,hole,subtract=True)
     return path
 
 
@@ -243,6 +266,17 @@ class LayerGeometry:
                 index(len(items), item_bounds)
                 items.append(_Fill(path, item_bounds, draw.polarity))
                 continue
+            if not draw.arc and start == end:
+                # A zero-length D01 is still a draw, not a pad/flash; its
+                # visible image equals a flash of the circular aperture.
+                # A zero-diameter draw has no exposure.
+                point = Bounds.from_points((start,)).expand(max(0.0, aperture.size_x) / 2)
+                path = QPainterPath()
+                if aperture.size_x > 0:
+                    path.addEllipse(QPointF(start.x, start.y), aperture.size_x / 2, aperture.size_x / 2)
+                index(len(items), point)
+                items.append(_Fill(path, point, draw.polarity))
+                continue
             ap_id = id(aperture)
             width = width_memo.get(ap_id)
             if width is None:
@@ -295,8 +329,13 @@ class LayerGeometry:
                             grid[grid_key] = [uid]
                         else:
                             bucket.append(uid)
+        templates = {}
         for flash in layer.flashes:
-            path = aperture_path(flash.aperture)
+            aid = id(flash.aperture)
+            path = templates.get(aid)
+            if path is None:
+                path = aperture_path(flash.aperture)
+                templates[aid] = path
             transform = QTransform().translate(flash.center.x, flash.center.y)
             if flash.aperture.rotation:
                 transform.rotate(flash.aperture.rotation)

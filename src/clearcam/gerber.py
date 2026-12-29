@@ -122,10 +122,14 @@ class GerberParser:
                             prior_point = Point(x, y)
                             layer.draws.append(Draw(start, prior_point, self.aperture,
                                                     polarity=self.polarity))
-                        elif not self.aperture.is_round:
+                        else:
                             if prior_point is None:
                                 prior_point = Point(x, y)
-                            layer.flashes.append(self._flash(prior_point))
+                            if self.aperture.is_round:
+                                layer.draws.append(Draw(prior_point, prior_point, self.aperture,
+                                                        polarity=self.polarity))
+                            else:
+                                layer.flashes.append(self._flash(prior_point))
                     continue
             if block.startswith("G54D"):
                 m = select(block)
@@ -272,7 +276,7 @@ class GerberParser:
     def _make_aperture(self, code: int, shape: str, parameters: tuple[float, ...],raw_parameters=()) -> Aperture:
         upper = shape.upper()
         if upper not in {"C","R","O","P"}:
-            from .gerber_macro import positive_macro
+            from .gerber_macro import positive_macro, preview_macro
             # Preserve the existing exact rotated rectangle specialization.
             if not raw_parameters:
                 rect=self._constant_macro_rectangle(code,upper)
@@ -285,6 +289,10 @@ class GerberParser:
                                 macro_geometry=geometry,keepout_radius=radius,macro_records=records)
             explicit=positive_macro(code,upper,self.macros.get(upper,""),raw_parameters,self.scale)
             if explicit is not None:return explicit
+            preview=preview_macro(code,shape,self.macros.get(upper,""),raw_parameters,self.scale)
+            if preview is not None:
+                self.layer.warnings.append(f"D{code} 宏光圈 {shape} 按原定义显示，仅供预览，不作为生产几何证据")
+                return preview
         if upper not in {"C","R","O","P"} and not parameters:
             rect = self._constant_macro_rectangle(code, upper)
             if rect is not None:
@@ -302,8 +310,10 @@ class GerberParser:
             return Aperture(code, upper, parameters[0], parameters[1] if len(parameters) > 1 else parameters[0],
                             hole=parameters[2] if len(parameters) > 2 else 0)
         if upper == "P":
-            return Aperture(code, upper, parameters[0], polygon_vertices=int(parameters[1]) if len(parameters) > 1 else 3,
-                            rotation=parameters[2] if len(parameters) > 2 else 0,
+            # Vertex count and degrees are dimensionless, even in MOIN files.
+            raw = raw_parameters or parameters
+            return Aperture(code, upper, parameters[0], polygon_vertices=int(raw[1]) if len(raw) > 1 else 3,
+                            rotation=raw[2] if len(raw) > 2 else 0,
                             hole=parameters[3] if len(parameters) > 3 else 0)
         from .panel_keepout import macro_radius
         from .parameter_macro import certify_parameter_macro
@@ -478,10 +488,13 @@ class GerberParser:
             if self.operation == 1 and (start != end or full_circle):
                 self._add_draw(Draw(start, end, self.aperture, arc, clockwise,
                                     Point(self.x + i, self.y + j) if arc else None, self.polarity))
-            elif self.operation == 1 and start == end and not self.aperture.is_round:
-                # A zero-length draw prints nothing with a round pen but paints
-                # the aperture itself when the pen is rectangular / polygonal.
-                self._add_flash(self._flash(end))
+            elif self.operation == 1 and start == end:
+                if self.aperture.is_round:
+                    self._add_draw(Draw(start, end, self.aperture, polarity=self.polarity))
+                else:
+                    # Retain historical compatibility for non-standard Altium
+                    # rectangular-pad draws; do not recategorize circular draws.
+                    self._add_flash(self._flash(end))
         self.x, self.y = x, y
 
     def _arc_points(self, start: Point, end: Point, i: float, j: float,
