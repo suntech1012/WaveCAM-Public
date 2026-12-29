@@ -13,7 +13,7 @@ from math import atan2, cos, degrees, floor, hypot, isfinite, sin
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QColor, QEnterEvent, QFont, QImage, QMouseEvent, QPainter, QPainterPath, QPaintEvent,
-                           QPen, QTransform, QWheelEvent)
+                           QPen, QResizeEvent, QTransform, QWheelEvent)
 from PySide6.QtWidgets import QWidget
 
 from .measure import (MeasuredHole, board_holes, hole_pick_score, hole_pitch, item_distance,
@@ -108,6 +108,7 @@ class GerberCanvas(QWidget):
         self._overview_buffers = {}
         self.scale = 10.0
         self.offset = QPointF(0, 0)
+        self._fit_active = True
         self.mirrored = False
         # View rotation in quarter turns clockwise: 0 / 1 / 2 / 3.
         # Layer bitmaps are still rendered in the un-rotated view frame (so the
@@ -388,6 +389,7 @@ class GerberCanvas(QWidget):
 
     def center_on(self, x: float, y: float, min_scale: float = 15.0) -> None:
         """Jump to a board point, centring it and zooming in if too far out."""
+        self._fit_active = False
         self.scale = min(20000.0, max(self.scale, min_scale))
         self.offset = self._offset_for_centre(QPointF(x, y))
         self.update()
@@ -557,6 +559,7 @@ class GerberCanvas(QWidget):
         self._publish_status()
 
     def fit(self) -> None:
+        self._fit_active = True
         self._overview_scale = None
         bounds = self.board.bounds
         if bounds is None:
@@ -577,6 +580,34 @@ class GerberCanvas(QWidget):
         self.offset = self._offset_for_centre(QPointF(center_x, center_y))
         self.update()
         self._publish_status()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        """Recompute a fitted board once Qt has given the canvas its real size.
+
+        Opening a file before the main window is shown (including a second
+        project window) initially fits a 640x480 placeholder. A later layout
+        resize must not leave this obsolete transform in the actual viewport.
+        For a manually panned/zoomed view, preserve the board point under the
+        viewport centre instead of discarding the operator's chosen zoom.
+        """
+        super().resizeEvent(event)
+        if not hasattr(self, "board") or not self.board.layers:
+            return
+        old, new = event.oldSize(), event.size()
+        if min(new.width(), new.height()) <= 0:
+            return
+        if self._fit_active or old.width() <= 0 or old.height() <= 0:
+            self.fit()
+            self._overview_scale = self.scale
+            self._overview_origin = QPointF(self.offset)
+        else:
+            dw, dh = new.width() - old.width(), new.height() - old.height()
+            if self.rotation % 2:
+                dw, dh = dh, dw
+            self.offset += QPointF(dw / 2, dh / 2)
+            self.update()
+            self._publish_status()
+        self._overview_buffers.clear()
 
     def _view_to_screen(self, vx: float, vy: float) -> tuple[float, float]:
         """Un-rotated view frame -> widget pixels (same mapping as _apply_view_transform)."""
@@ -976,6 +1007,7 @@ class GerberCanvas(QWidget):
 
     def zoom_at(self, screen: QPointF, factor: float) -> None:
         board = self.to_board(screen)
+        self._fit_active = False
         self.scale = min(20000.0, max(0.01, self.scale * factor))
         self.offset = self._offset_for_centre(board, screen)
         self.coordinatesChanged.emit(board.x(), board.y(), self.scale / 10.0)
@@ -1015,6 +1047,7 @@ class GerberCanvas(QWidget):
         if self._panning:
             x,y = self._screen_to_view(screen.x(),screen.y())
             a,b = self._screen_to_view(self._last_mouse.x(),self._last_mouse.y())
+            self._fit_active = False
             self.offset += QPointF(x-a,y-b)
             self._last_mouse = screen
             self.update()
