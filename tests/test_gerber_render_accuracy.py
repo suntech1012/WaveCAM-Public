@@ -88,3 +88,25 @@ def test_thermal_primitive_and_rotation_display_only():
     a=preview_macro(10,'T','T*7,0,0,2,1,.2,45*',(),1.)
     p=aperture_path(a)
     assert p.contains(QPointF(.8,0)) and not p.contains(QPointF(.6,.6))
+
+
+def test_dense_overview_preserves_dark_clear_dark_order():
+    from clearcam.overview import raster_overview
+    from test_gerber_exposure_order import _HDR, _MIXED
+    app=QApplication.instance() or QApplication([])
+    layer=GerberParser().parse(_HDR+_MIXED+'M02*','UT.GTL')
+    size=QSize(320,240);scale=32;offset=QPointF(0,240)
+    fast=raster_overview(layer,size,scale,offset,False,compare_mode=True)
+    exact,_=LayerRenderer().layer_image(layer,size,scale,offset,sim=True)
+    assert fast==exact
+    assert fast.pixelColor(160,112).alpha()==255
+    assert fast.pixelColor(140,112).alpha()==0
+
+
+def test_dense_overview_retains_round_zero_length_draw():
+    from clearcam.overview import raster_overview
+    app=QApplication.instance() or QApplication([])
+    layer=GerberParser().parse('%FSLAX36Y36*% %MOMM*% %ADD10C,1*% D10* X1000000Y1000000D02* X1000000Y1000000D01* M02*','top.gtl')
+    image=raster_overview(layer,QSize(300,300),100,QPointF(50,250),False,compare_mode=True)
+    assert image.pixelColor(150,150).alpha()>240
+    assert image.pixelColor(210,150).alpha()==0

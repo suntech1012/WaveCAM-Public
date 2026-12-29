@@ -9,10 +9,19 @@ from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPolygon
 
 from .model import arc_points
 from .project import LAYER_COLORS
-from .render import aperture_path, point_path, swept_path
+from .render import LayerRenderer, aperture_path, point_path, swept_path
 
 
 def raster_overview(layer, size, scale, offset, mirrored, *, compare_mode=False):
+    # A grouped fast draw pass cannot preserve dark/clear operations across
+    # primitive types (a pad flashed after a cut-out would be erased again).
+    # Likewise a circular zero-length draw needs explicit disk rendering.
+    # Delegate only these cases to the existing exact-order renderer; ordinary
+    # dense positive traces keep the fast path.
+    if layer.paint_order_required() or any(d.aperture.is_round and not d.arc and d.start == d.end for d in layer.draws):
+        image, _ = LayerRenderer().layer_image(layer, size, scale, offset,
+                                               mirrored=mirrored, sim=compare_mode)
+        return image
     # Cap the dense overview raster to around 760 logical pixels on its long side.
     # Use one aspect-preserving scale for geometry and for compositing it back.
     # Interactive inspection and simulation do not use this raster.
